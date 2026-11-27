@@ -1,22 +1,15 @@
-# Build artifacts & binaries
+# Build outputs
 bin/
 obj/
-daemon/obj/
-app/obj/
-app/bin/
-app/eboot.bin
-app/*.pkg
-*.pkg
 *.o
 *.elf
-*.oelf
 
-# Generated SFO
-app/sce_sys/param.sfo
-
-# IDE & Editor files
+# Local dev / IDE files
 .vscode/
 .idea/
+compile_commands.json
+.cache/
+.ps4ip
 *.swp
 *.swo
 *~
