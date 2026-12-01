@@ -21,6 +21,7 @@ if (-not (Test-Path "$PROJECT/bin")) { New-Item -ItemType Directory -Path "$PROJ
 $CFLAGS = @(
     "--target=x86_64-pc-freebsd12-elf",
     "-fPIC",
+    "-mno-red-zone",
     "-funwind-tables",
     "-fno-delete-null-pointer-checks",
     "-c",

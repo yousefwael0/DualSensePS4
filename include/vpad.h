@@ -21,6 +21,7 @@ int  vpad_slot_open_dev(VPadSource source, uint64_t device_key, int *out_slot);
 void vpad_slot_close(int slot);
 bool vpad_slot_is_active(int slot);
 int  vpad_send_data_slot(int slot, const OrbisPadData *data);
+int  vpad_set_battery_slot(int slot, uint8_t charge_status, uint8_t battery_pct);
 int  vpad_get_assigned_slot_num(int slot);
 void vpad_shutdown(void);
 void vpad_poll_rumble(void);

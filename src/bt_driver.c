@@ -77,7 +77,6 @@ typedef struct {
     uint8_t  rumble_seq;
     uint8_t  battery_pct;
     uint8_t  battery_status;
-    bool     low_battery_notified;
     float    orientation[4];        // x, y, z, w
     uint64_t last_motion_time;
     DualSenseCalibration calibration;
@@ -1174,16 +1173,9 @@ static void decode_dualsense_bt_report(BtDevice* dev, const uint8_t* report, siz
 
         dev->battery_pct = battery_pct;
         dev->battery_status = battery_status;
-
-        // Native-style low-battery warning (once at <=15% while discharging; resets on charge or >=25%)
-        if (battery_status == 0 && battery_pct <= 15) {
-            if (!dev->low_battery_notified) {
-                dev->low_battery_notified = true;
-                int player = (dev->vpad_slot >= 0) ? vpad_get_assigned_slot_num(dev->vpad_slot) : 1;
-                daemon_notify("DualSense (Player %d): Battery Low (%d%%)", player, battery_pct);
-            }
-        } else if (battery_status != 0 || battery_pct >= 25) {
-            dev->low_battery_notified = false;
+        if (dev->vpad_slot >= 0) {
+            uint8_t ps4_charge_status = (battery_status <= 2) ? battery_status : 5;
+            vpad_set_battery_slot(dev->vpad_slot, ps4_charge_status, battery_pct);
         }
 
         static uint64_t s_last_battery_update = 0;

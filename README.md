@@ -12,7 +12,8 @@ No companion app. No INI files. No custom button combos or fake overrides. Just 
 - **Native lightbar & brightness:** Raw 1:1 PS4 RGB passthrough (games get full 0..255 colors) plus PS4's sidebar **Bright / Medium / Dim** setting (`setting[12]`) applied to both the lightbar and DualSense's white player LED.
 - **Account switching & Log Out:** PS4 owns user binding natively. Switch User works across accounts, and logging out physically powers off the DualSense cleanly via Sony's `/dev/bt` `sceBtStartDisconnect` (`0x8008620B`) without unpairing.
 - **Native idle auto-off:** Reads PS4's own **Settings > Power Save > Set Time Until Controllers Turn Off** (`0x02820400` via `libSceRegMgr.sprx`) dynamically and powers off the DualSense when idle.
-- **Instant disconnect & low-battery alert:** Handles `/dev/bt` disconnect events (`0x19`) immediately and pops a one-shot PS4 toast when discharging at ≤ 15%.
+- **Native battery bars, charging & low-battery alerts:** Feeds DualSense's real percentage and charging state into PS4's own `/dev/hid` battery path (`jedi_get_battery_state` + `jedi_notify_mbus_status`), so the Quick Menu battery bars, charging animation, and PS4's native low-battery notification all work without any extra `.prx` plugin.
+- **Instant disconnect:** Handles `/dev/bt` disconnect events (`0x19`) immediately.
 
 ## Why this exists (what changed from OneFamily)
 
@@ -53,7 +54,6 @@ You can save your PS4 IP in a gitignored `.ps4ip` file in the repo root to skip 
 ## Known PS4 limits
 
 - **No wake from Rest Mode / Cold Off via PS button:** Handled by PS4's separate standby chip while GoldHEN isn't running.
-- **No Quick Menu battery icon:** `libScePad` exposes no `SetBattery` API for virtual pads.
 - **No Bluetooth speaker / 3.5 mm audio:** DualSense uses proprietary HID audio packets over BT (wired USB speaker audio is tracked in Issues).
 - **Quick Menu "Turn Off Device":** Use the DualSense ("Wireless Controller") entry — `/dev/hid` ignores disconnect requests on the virtual DS4 entry.
 

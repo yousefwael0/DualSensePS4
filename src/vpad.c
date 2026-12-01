@@ -67,6 +67,9 @@ typedef struct {
     uint64_t last_rumble_send_us;
     int stop_retries_remaining;
     int assigned_slot;
+    uint8_t last_batt_status;
+    uint8_t last_batt_pct;
+    bool has_set_battery;
 } VPadSlotState;
 
 static VPadSlotState g_slots[VPAD_MAX_SLOTS];
@@ -83,6 +86,293 @@ static scePadVirtualDeviceGetRemoteSetting_t p_scePadVirtualDeviceGetRemoteSetti
 
 static sceMbusInit_t                         p_sceMbusInit = NULL;
 static sceMbusDisconnectDevice_t             p_sceMbusDisconnectDevice = NULL;
+
+// Native /dev/hid battery bridge: lets virtual DS4 (conn_type == 3) expose real DualSense
+// battery state via PS4's own jedi_get_battery_state() -> SceSysCore -> SceShellUI path.
+typedef struct {
+    bool     resolved;
+    bool     patched;
+    uint64_t kbase;
+    uint64_t patch_addr;     // 2-byte `and $0xFE, %al` (24 FE <-> 90 90)
+    uint64_t jedi_table;     // 16-entry JediDevice* table
+    uint64_t find_device;    // JediDevice *find_device(int devId, void *table, int count)
+    uint64_t notify_status;  // int jedi_notify_mbus_status(JediDevice *dev, int type, void *arg)
+    uint32_t dev_state_off;  // offset of JediState* in JediDevice (0x130)
+    uint32_t batt_off;       // offset of { uint32_t chargeStatus; uint8_t level; } in JediState (0x5EA0)
+} VPadBattKernel;
+
+static VPadBattKernel s_batt_kern;
+
+struct BattPatchReq {
+    int            restore;
+    VPadBattKernel info;
+    int            rc;
+};
+
+struct BattPatchArgs {
+    void               *function;
+    struct BattPatchReq *request;
+};
+
+static int kernel_patch_jedi_battery(void *thread, struct BattPatchArgs *args) {
+    (void)thread;
+    if (!args || !args->request) return 22;
+    struct BattPatchReq *req = args->request;
+
+    uint32_t lo, hi;
+    __asm__ volatile("rdmsr" : "=a"(lo), "=d"(hi) : "c"(0xC0000082));
+    uint64_t base = (((uint64_t)hi << 32) | lo) - 0x1C0;
+    if ((base >> 48) != 0xFFFF || (base & 0x3FFF)) {
+        req->rc = -1;
+        return 22;
+    }
+
+    if (!req->info.resolved) {
+        // Scan kernel .text for jedi_get_battery_state virtual-device filter:
+        //   41 C7 07 05 00 00 00  movl $5, (%r15)
+        //   45 31 F6              xorl %r14d, %r14d
+        //   8A 43 18              movb 0x18(%rbx), %al
+        //   [24 FE | 90 90]       andb $0xFE, %al (or patched NOPs)
+        //   3C 02                 cmpb $2, %al
+        //   0F 84                 je   ...
+        const uint64_t scan_start = 0x00500000ULL;
+        const uint64_t scan_end   = 0x006C0000ULL;
+        uint64_t anchor = 0;
+
+        for (uint64_t off = scan_start; off + 0x140 <= scan_end; off++) {
+            const volatile uint8_t *p = (const volatile uint8_t *)(base + off);
+            if (p[0] != 0x41 || p[1] != 0xC7 || p[2] != 0x07 || p[3] != 0x05) continue;
+            if (p[4] != 0x00 || p[5] != 0x00 || p[6] != 0x00) continue;
+            if (p[7] != 0x45 || p[8] != 0x31 || p[9] != 0xF6) continue;
+            if (p[10] != 0x8A || p[11] != 0x43 || p[12] != 0x18) continue;
+            bool is_orig  = (p[13] == 0x24 && p[14] == 0xFE);
+            bool is_patch = (p[13] == 0x90 && p[14] == 0x90);
+            if (!is_orig && !is_patch) continue;
+            if (p[15] != 0x3C || p[16] != 0x02 || p[17] != 0x0F || p[18] != 0x84) continue;
+            if (p[23] != 0x48 || p[24] != 0x8B || p[25] != 0x83) continue;
+            anchor = base + off;
+            break;
+        }
+
+        if (!anchor) {
+            req->rc = -2;
+            return 0;
+        }
+
+        uint32_t dev_state_off = *(const volatile uint32_t *)(anchor + 26);
+
+        // Decode jedi_table (`48 8D 35 disp32`) and find_device (`BA 10 00 00 00 E8 rel32`) before anchor
+        uint64_t jedi_table = 0;
+        uint64_t find_device = 0;
+        for (int back = 16; back <= 0x48; back++) {
+            const volatile uint8_t *q = (const volatile uint8_t *)(anchor - back);
+            if (q[0] == 0x48 && q[1] == 0x8D && q[2] == 0x35 &&
+                q[7] == 0xBA && q[8] == 0x10 && q[9] == 0x00 && q[10] == 0x00 && q[11] == 0x00 &&
+                q[12] == 0xE8) {
+                int32_t disp = *(const volatile int32_t *)(q + 3);
+                int32_t rel  = *(const volatile int32_t *)(q + 13);
+                jedi_table  = (anchor - back + 7) + (int64_t)disp;
+                find_device = (anchor - back + 17) + (int64_t)rel;
+                break;
+            }
+        }
+
+        // Decode battery struct offset (`48 8B 80 off32 49 89 07`) after anchor
+        uint32_t batt_off = 0;
+        for (int fwd = 0x80; fwd <= 0x130; fwd++) {
+            const volatile uint8_t *q = (const volatile uint8_t *)(anchor + fwd);
+            if (q[0] == 0x48 && q[1] == 0x8B && q[2] == 0x80 &&
+                q[7] == 0x49 && q[8] == 0x89 && q[9] == 0x07) {
+                batt_off = *(const volatile uint32_t *)(q + 3);
+                break;
+            }
+        }
+
+        if (!jedi_table || !find_device || !batt_off || (jedi_table >> 48) != 0xFFFF || (find_device >> 48) != 0xFFFF) {
+            req->rc = -3;
+            return 0;
+        }
+
+        // Optional: locate jedi_notify_mbus_status(dev, 0, 0) called on battery change:
+        //   39 01                cmpl %eax, (%rcx)
+        //   75 0B                jne  +0x0b
+        //   8A 85 ?? ?? ?? ??    movb disp(%rbp), %al
+        //   38 41 04             cmpb %al, 0x4(%rcx)
+        //   74 ??                je   ...
+        //   31 F6                xorl %esi, %esi
+        //   31 D2                xorl %edx, %edx
+        //   E8 [rel32]           callq jedi_notify_mbus_status
+        uint64_t notify_status = 0;
+        for (uint64_t off = scan_start; off + 24 <= scan_end; off++) {
+            const volatile uint8_t *p = (const volatile uint8_t *)(base + off);
+            if (p[0] == 0x39 && p[1] == 0x01 && p[2] == 0x75 && p[3] == 0x0B &&
+                p[4] == 0x8A && p[5] == 0x85 &&
+                p[10] == 0x38 && p[11] == 0x41 && p[12] == 0x04 &&
+                p[13] == 0x74 && p[15] == 0x31 && p[16] == 0xF6 &&
+                p[17] == 0x31 && p[18] == 0xD2 && p[19] == 0xE8) {
+                int32_t rel = *(const volatile int32_t *)(p + 20);
+                uint64_t cand = (base + off + 24) + (int64_t)rel;
+                if ((cand >> 48) == 0xFFFF && *(const volatile uint8_t *)cand == 0x55) {
+                    notify_status = cand;
+                    break;
+                }
+            }
+        }
+
+        req->info.kbase         = base;
+        req->info.patch_addr    = anchor + 13;
+        req->info.jedi_table    = jedi_table;
+        req->info.find_device   = find_device;
+        req->info.notify_status = notify_status;
+        req->info.dev_state_off = dev_state_off;
+        req->info.batt_off      = batt_off;
+        req->info.resolved      = true;
+    }
+
+    volatile uint8_t *patch = (volatile uint8_t *)req->info.patch_addr;
+    bool cur_orig  = (patch[0] == 0x24 && patch[1] == 0xFE);
+    bool cur_patch = (patch[0] == 0x90 && patch[1] == 0x90);
+    if (!cur_orig && !cur_patch) {
+        req->rc = -4;
+        return 0;
+    }
+
+    if ((!req->restore && cur_patch) || (req->restore && cur_orig)) {
+        req->info.patched = !req->restore;
+        req->rc = 0;
+        return 0;
+    }
+
+    uint64_t flags, cr0;
+    __asm__ volatile("pushfq; popq %0; cli; mov %%cr0, %1" : "=r"(flags), "=r"(cr0) :: "memory");
+    uint64_t writable = cr0 & ~(1ULL << 16);
+    __asm__ volatile("mov %0, %%cr0" :: "r"(writable) : "memory");
+
+    if (req->restore) {
+        patch[0] = 0x24;
+        patch[1] = 0xFE;
+    } else {
+        patch[0] = 0x90;
+        patch[1] = 0x90;
+    }
+
+    __asm__ volatile("mov %0, %%cr0; pushq %1; popfq" :: "r"(cr0), "r"(flags) : "memory", "cc");
+    req->info.patched = !req->restore;
+    req->rc = 0;
+    return 0;
+}
+
+struct BattWriteReq {
+    VPadBattKernel info;
+    int            dev_id;
+    uint32_t       charge_status;
+    uint8_t        battery_pct;
+    int            rc;
+};
+
+struct BattWriteArgs {
+    void               *function;
+    struct BattWriteReq *request;
+};
+
+typedef void *(*jedi_find_device_t)(int dev_id, void *table, int count);
+typedef int (*jedi_notify_status_t)(void *dev, int event_type, void *arg);
+
+static int kernel_write_jedi_battery(void *thread, struct BattWriteArgs *args) {
+    (void)thread;
+    if (!args || !args->request) return 22;
+    struct BattWriteReq *req = args->request;
+    if (!req->info.resolved || !req->info.find_device || !req->info.jedi_table) {
+        req->rc = -1;
+        return 0;
+    }
+
+    jedi_find_device_t find_dev = (jedi_find_device_t)req->info.find_device;
+    uint8_t *dev = (uint8_t *)find_dev(req->dev_id, (void *)req->info.jedi_table, 16);
+    if (!dev || ((uint64_t)dev >> 48) != 0xFFFF) {
+        req->rc = -2;
+        return 0;
+    }
+
+    // Only touch our virtual DualShock 4 (conn_type == 3)
+    if (dev[0x18] != 3) {
+        req->rc = -3;
+        return 0;
+    }
+
+    uint8_t *state = *(uint8_t **)(dev + req->info.dev_state_off);
+    if (!state || ((uint64_t)state >> 48) != 0xFFFF) {
+        req->rc = -4;
+        return 0;
+    }
+
+    uint64_t packed = (uint64_t)req->charge_status | ((uint64_t)req->battery_pct << 32);
+    *(volatile uint64_t *)(state + req->info.batt_off) = packed;
+
+    // Push native MBus BATTERY_STATUS_CHANGED event so SceShellUI updates & fires native low-battery alerts
+    if (req->charge_status != 5 && req->info.notify_status) {
+        jedi_notify_status_t notify_fn = (jedi_notify_status_t)req->info.notify_status;
+        req->rc = notify_fn(dev, 0, NULL);
+        return 0;
+    }
+
+    req->rc = 0;
+    return 0;
+}
+
+static void vpad_battery_patch_apply(int restore) {
+    if (restore && !s_batt_kern.resolved) return;
+    if (!restore && s_batt_kern.patched) return;
+
+    struct BattPatchReq req;
+    memset(&req, 0, sizeof(req));
+    req.restore = restore;
+    req.info = s_batt_kern;
+    long ret = daemon_syscall(11 /* SYS_KEXEC */, (long)kernel_patch_jedi_battery, (long)&req, 0);
+    if (ret == 0 && req.rc == 0) {
+        s_batt_kern = req.info;
+        daemon_log(LOG_LEVEL_INFO, "vpad: Kernel battery patch (restore=%d) ok (patch=+0x%llX table=+0x%llX notify=+0x%llX state=0x%X batt=0x%X)",
+                   restore,
+                   (unsigned long long)(s_batt_kern.patch_addr - s_batt_kern.kbase),
+                   (unsigned long long)(s_batt_kern.jedi_table - s_batt_kern.kbase),
+                   s_batt_kern.notify_status ? (unsigned long long)(s_batt_kern.notify_status - s_batt_kern.kbase) : 0ULL,
+                   s_batt_kern.dev_state_off, s_batt_kern.batt_off);
+    } else {
+        daemon_log(LOG_LEVEL_WARN, "vpad: Kernel battery patch (restore=%d) skipped (ret=%ld rc=%d)", restore, ret, req.rc);
+    }
+}
+
+int vpad_set_battery_slot(int slot, uint8_t charge_status, uint8_t battery_pct) {
+    if (slot < 0 || slot >= VPAD_MAX_SLOTS || !g_slots[slot].active || g_slots[slot].handle < 0) {
+        return -1;
+    }
+    if (!s_batt_kern.patched) return -1;
+
+    VPadSlotState *s = &g_slots[slot];
+    if (battery_pct > 100) battery_pct = 100;
+    if (s->has_set_battery && s->last_batt_status == charge_status && s->last_batt_pct == battery_pct) {
+        return 0;
+    }
+
+    struct BattWriteReq req;
+    memset(&req, 0, sizeof(req));
+    req.info          = s_batt_kern;
+    req.dev_id        = s->handle;
+    req.charge_status = charge_status;
+    req.battery_pct   = battery_pct;
+
+    long ret = daemon_syscall(11 /* SYS_KEXEC */, (long)kernel_write_jedi_battery, (long)&req, 0);
+    if (ret == 0 && req.rc >= 0) {
+        s->last_batt_status = charge_status;
+        s->last_batt_pct    = battery_pct;
+        s->has_set_battery  = true;
+        daemon_log(LOG_LEVEL_INFO, "vpad: Slot %d (handle=0x%X) battery -> %u%% (chargeStatus=%u, notify_rc=0x%X)",
+                   slot, s->handle, battery_pct, charge_status, req.rc);
+        return 0;
+    }
+    daemon_log(LOG_LEVEL_WARN, "vpad: Slot %d battery write failed (ret=%ld rc=0x%X)", slot, ret, req.rc);
+    return -1;
+}
 
 static sceUserServiceInitialize_t            p_sceUserServiceInitialize = NULL;
 static sceUserServiceGetLoginUserIdList_t    p_sceUserServiceGetLoginUserIdList = NULL;
@@ -248,6 +538,7 @@ static int vpad_ensure_subsystem(void) {
     }
 
     init_user_service();
+    vpad_battery_patch_apply(0);
 
     if (!p_scePadVirtualDeviceAddDevice || !p_scePadVirtualDeviceInsertData) {
         daemon_log(LOG_LEVEL_ERROR, "VirtualDevice APIs not exported by libScePad");
@@ -299,6 +590,9 @@ int vpad_slot_open_dev(VPadSource source, uint64_t device_key, int *out_slot) {
     g_slots[slot].assigned_slot = slot + 1;
 
     daemon_log(LOG_LEVEL_INFO, "vpad: Slot %d created (handle=0x%X)", slot, vHandle);
+
+    // Initialize kernel battery state to Invalid (5) until the first 0x31 report arrives
+    vpad_set_battery_slot(slot, 5, 0);
 
     // Send one clean neutral frame so the virtual pad is registered live with the PS4
     OrbisPadData neutral;
@@ -373,6 +667,7 @@ void vpad_shutdown(void) {
     for (int i = 0; i < VPAD_MAX_SLOTS; i++) {
         if (g_slots[i].active) vpad_slot_close(i);
     }
+    vpad_battery_patch_apply(1);
     vpad_elevate_creds(1);
 }
 
