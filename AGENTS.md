@@ -62,7 +62,10 @@ Minimal, DualSense-only GoldHEN background payload (~106 KB, 5 C files) for jail
 - **Quick Menu "Turn Off Device" on PS4 controller icon:** `/dev/hid` ignores `scePadDisconnectPort` (`0x80084806`) on virtual pads; only the DualSense `/dev/bt` entry fires `ev_type == 0x19`.
 - **Wake from Rest Mode / Cold Off via PS button:** Handled by PS4's separate standby chip while GoldHEN isn't running.
 - **Bluetooth speaker / 3.5 mm audio:** DualSense BT uses proprietary 142B+ HID reports (`0x32`–`0x39`); not viable over BT.
+- **Adaptive / haptic triggers:** Intentional non-goal — PS4 games don't support them, and locking triggers to one static mode via an external app defeats immersion.
 - **Open GitHub Issues:**
   - `#1` Wired USB DualSense support (`054C:0CE6`/`0DF2`, report `0x01`/`0x02`, clean BT ↔ USB handoff, check Feature Report `0x09` cable pairing).
   - `#2` Controller speaker audio over USB (GoldHEN `.prx` hooking `libSceAudioOut` `PORT_TYPE_PADSPK` + DualSense UAC1 isochronous audio).
   - `#3` Match DualSense white player LEDs (`out[46]`) to PS4's actual player slot when paired alongside a real DS4.
+  - `#5` User-friendly installation and auto-update flow (no manual FTP / `payloads.ini` editing; preserve other AutoRun entries).
+- **Docs split:** Keep `README.md` plain and user-facing (no raw ioctls, offsets, or internal Sony function names); keep technical internals here in `AGENTS.md`.
