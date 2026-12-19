@@ -1,6 +1,6 @@
 # DualSensePS4
 
-A lightweight (~106 KB) GoldHEN background payload forked from [OneFamily](https://github.com/ChiricoG/OneFamily) for jailbroken PS4 consoles (FW 9.00 – 13.52) that makes a PS5 DualSense work wirelessly over Bluetooth as close to a native DualShock 4 as the PS4 allows.
+A lightweight (~264 KB) GoldHEN background payload forked from [OneFamily](https://github.com/ChiricoG/OneFamily) for jailbroken PS4 consoles (FW 9.00 – 13.52) that makes a PS5 DualSense work wirelessly over Bluetooth as close to a native DualShock 4 as the PS4 allows, including wireless 3.5 mm headphone jack audio.
 
 Removed companion app, INI files and custom button combos.
 
@@ -13,15 +13,16 @@ Removed companion app, INI files and custom button combos.
 - **Account switching & Log Out:** PS4 handles user switching across accounts natively, and logging out cleanly powers off the DualSense without unpairing it.
 - **Native idle auto-off:** Follows PS4's own **Settings > Power Save > Set Time Until Controllers Turn Off** or the Quick Menu (Hold PS button) settings and powers off the DualSense when idle.
 - **Native battery bars, charging & low-battery alerts:** Feeds the DualSense's real battery level and charging state directly into the PS4, so the Quick Menu battery bars, charging animation, and PS4's native low-battery notification all work without any extra plugins.
+- **Wireless 3.5 mm headphone jack audio:** Plug stereo headphones straight into the DualSense over Bluetooth. The PS4 handles TV mute and unmute, Quick Menu **Volume Control (Headphones)**, and **Output to Headphones** (**All Audio** / **Chat Audio**) natively while audio streams to the DualSense's headphone jack.
 - **Instant disconnect:** Detects when the DualSense powers off or disconnects right away.
 
 ## Why this exists (what changed from OneFamily)
 
 This started as a fork of the great work done at [OneFamily](https://github.com/ChiricoG/OneFamily), which supports dozens of USB controllers and ships a companion `.pkg` app, hundreds of INI profiles, and custom translation layers.
 
-I went for a different approach of perfecting only the DualSense to provide as close to a native DualShock 4 experience as possible on PS4 without fighting extra software, so I stripped the repo down to 5 C files and replaced the custom logic with native PS4 behavior:
+I went for a different approach of perfecting only the DualSense to provide as close to a native DualShock 4 experience as possible on PS4 without fighting extra software, so I stripped the repo down to 6 C files (plus a minimal bundled Opus encoder for wireless headphone audio) and replaced the custom logic with native PS4 behavior:
 
-1. **Removed the companion app, INI config layer, and all non-DualSense drivers.** Everything you'd want to configure (vibration, lightbar brightness, controller auto-off, button assignments) already exists in PS4 Settings. Binary shrank from ~256 KB + `.pkg` app to ~106 KB standalone.
+1. **Removed the companion app, INI config layer, and all non-DualSense drivers.** Everything you'd want to configure (vibration, lightbar brightness, headphone volume, controller auto-off, button assignments) already exists in PS4 Settings. Standalone ~264 KB payload with no companion `.pkg` app.
 2. **Made input and output pure 1:1 passthrough.** Removed artificial stick deadzones, trigger swaps, fake button combos, Mute-to-Touchpad remapping, fake touchpad clicks, 4-second rumble cutoffs, clipped lightbar colors, the extra virtual PS press on connect, and constant Bluetooth keepalive spam.
 3. **Switched rumble to DualSense's DS4-compatible mode.** Old haptics mode made light rumbles feel harsh and maxed out; switching to DualSense's DualShock 4-compatible vibration mode matches a real DS4's feel.
 4. **Stopped interfering with PS4 account ownership.** Removed forced account-binding overrides that broke Switch User, and added clean physical Bluetooth power-off on Log Out and idle timeout without unpairing.
@@ -56,7 +57,7 @@ You can save your PS4 IP in a gitignored `.ps4ip` file in the repo root to skip 
 ## Known PS4 limits
 
 - **No wake from Rest Mode / Cold Off via PS button:** Handled by PS4's separate standby chip while GoldHEN isn't running.
-- **No Bluetooth speaker / 3.5 mm audio:** DualSense uses proprietary audio packets over Bluetooth (wired USB speaker audio is possible and tracked in Issues).
+- **No Bluetooth 3.5 mm microphone or controller speaker:** Stereo headphone output works wirelessly over Bluetooth (one active headset at a time). 3.5 mm microphone input over Bluetooth is not supported, and controller speaker audio is planned for wired USB.
 - **Quick Menu "Turn Off Device":** Use the DualSense ("Wireless Controller") entry — PS4 ignores disconnect requests on the virtual DualShock 4 entry.
 - **No haptic triggers:** PS4 games do not support them. Adding support through an extra app only locks the triggers to one mode, which defeats the whole immersion idea.
 
@@ -68,3 +69,5 @@ I'm open and happy to review any pull requests and issues you may open. However,
 
 - [ChiricoG / OneFamily](https://github.com/ChiricoG/OneFamily) — original PS4 virtual-pad daemon and firmware allowlist foundation this project started from.
 - **Diram1x** — DualSense Bluetooth protocol and PS4 Bluetooth packet research.
+- [GeorgLegato / LinuxAudio4Dualsense5](https://github.com/GeorgLegato/LinuxAudio4Dualsense5) & [awalol / DS5Dongle](https://github.com/awalol/DS5Dongle) — DualSense Bluetooth Opus audio packet format research.
+- [Xiph.Org libopus](https://opus-codec.org/) — BSD-licensed Opus CELT encoder used for wireless headphone audio.

@@ -4,6 +4,7 @@
 
 #include "vpad.h"
 #include "bt_driver.h"
+#include "bt_audio.h"
 #include "log.h"
 #include "daemon_syscalls.h"
 #include "ds4.h"
@@ -70,6 +71,7 @@ typedef struct {
     uint8_t last_batt_status;
     uint8_t last_batt_pct;
     bool has_set_battery;
+    uint8_t last_jack_type;
 } VPadSlotState;
 
 static VPadSlotState g_slots[VPAD_MAX_SLOTS];
@@ -87,18 +89,31 @@ static scePadVirtualDeviceGetRemoteSetting_t p_scePadVirtualDeviceGetRemoteSetti
 static sceMbusInit_t                         p_sceMbusInit = NULL;
 static sceMbusDisconnectDevice_t             p_sceMbusDisconnectDevice = NULL;
 
-// Native /dev/hid battery bridge: lets virtual DS4 (conn_type == 3) expose real DualSense
-// battery state via PS4's own jedi_get_battery_state() -> SceSysCore -> SceShellUI path.
+// Native /dev/hid battery & 3.5mm jack bridge:
+// 1. Lets virtual DS4 (conn_type == 3) expose real DualSense battery state via jedi_get_battery_state().
+// 2. Clears bit 62 on virtual DS4's synthetic btAddr (0x4000000000000000 | handle -> 48-bit handle)
+//    so SceSysCore matches bus=8 BT JACK_CONNECTED / JACK_DISCONNECTED events natively.
 typedef struct {
     bool     resolved;
     bool     patched;
     uint64_t kbase;
-    uint64_t patch_addr;     // 2-byte `and $0xFE, %al` (24 FE <-> 90 90)
-    uint64_t jedi_table;     // 16-entry JediDevice* table
-    uint64_t find_device;    // JediDevice *find_device(int devId, void *table, int count)
-    uint64_t notify_status;  // int jedi_notify_mbus_status(JediDevice *dev, int type, void *arg)
-    uint32_t dev_state_off;  // offset of JediState* in JediDevice (0x130)
-    uint32_t batt_off;       // offset of { uint32_t chargeStatus; uint8_t level; } in JediState (0x5EA0)
+    uint64_t patch_addr;        // 2-byte `and $0xFE, %al` (24 FE <-> 90 90)
+    uint64_t jedi_table;        // 16-entry JediDevice* table
+    uint64_t find_device;       // JediDevice *find_device(int devId, void *table, int count)
+    uint64_t notify_status;     // int jedi_notify_mbus_status(JediDevice *dev, int type, void *arg)
+    uint32_t dev_state_off;     // offset of JediState* in JediDevice (0x130)
+    uint32_t batt_off;          // offset of { uint32_t chargeStatus; uint8_t level; } in JediState (0x5EA0)
+    uint64_t vaddr_bit62_patch; // 1-byte `0x40` <-> `0x00` in movabs $0x4000000000000000, %rcx
+    uint64_t mbus_bt_notify;    // int mbus_bt_notify(uint64_t btAddr, uint32_t cmd, uint32_t unused, uint32_t jackType)
+    uint32_t mbus_jack_cmd;     // cmd value in bus=8 table for BT jack event (sets r11w=7)
+    uint32_t mbus_jack_val_off; // arg4 value in tbl3 that maps to event=6 (JACK_DISCONNECTED)
+    uint32_t mbus_jack_val_hp;  // arg4 value in tbl3 that maps to event=7, type=1 (JACK_CONNECTED HP)
+    uint64_t vol_cmp3_patch;    // 1-byte `0x03` <-> `0x02` in jedi_set_volume_gain
+    uint64_t vol_test0_patch;   // 3-byte `84 C0 74` <-> `3C 01 75` in jedi_set_volume_gain
+    uint64_t vol_je_patch;      // 2-byte `74 rel8` <-> `90 90` (skip 0x1c4 check for virtual DS4)
+    uint8_t  vol_je_rel8;       // original rel8 byte for vol_je_patch
+    uint32_t vol_flag_off;      // offset of dirty flags in JediState (0x274)
+    uint32_t vol_hp_off;        // offset of headphone volume byte in JediState (0x299)
 } VPadBattKernel;
 
 static VPadBattKernel s_batt_kern;
@@ -219,14 +234,174 @@ static int kernel_patch_jedi_battery(void *thread, struct BattPatchArgs *args) {
             }
         }
 
-        req->info.kbase         = base;
-        req->info.patch_addr    = anchor + 13;
-        req->info.jedi_table    = jedi_table;
-        req->info.find_device   = find_device;
-        req->info.notify_status = notify_status;
-        req->info.dev_state_off = dev_state_off;
-        req->info.batt_off      = batt_off;
-        req->info.resolved      = true;
+        // Optional: locate virtual DS4 btAddr bit-62 stamp:
+        //   48 B9 00 00 00 00 00 00 00 [40|00]  movabsq $0x4000000000000000, %rcx
+        //   8B 70 04                            movl    0x4(%rax), %esi
+        //   48 09 F1                            orq     %rsi, %rcx
+        uint64_t vaddr_bit62_patch = 0;
+        for (uint64_t off = scan_start; off + 16 <= scan_end; off++) {
+            const volatile uint8_t *p = (const volatile uint8_t *)(base + off);
+            if (p[0] == 0x48 && p[1] == 0xB9 &&
+                p[2] == 0x00 && p[3] == 0x00 && p[4] == 0x00 && p[5] == 0x00 &&
+                p[6] == 0x00 && p[7] == 0x00 && p[8] == 0x00 &&
+                (p[9] == 0x40 || p[9] == 0x00) &&
+                p[10] == 0x8B && p[11] == 0x70 && p[12] == 0x04 &&
+                p[13] == 0x48 && p[14] == 0x09 && p[15] == 0xF1) {
+                vaddr_bit62_patch = base + off + 9;
+                break;
+            }
+        }
+
+        // Optional: locate mbus_bt_notify wrapper + dynamic bus=8 BT jack cmd (r11w=7) & jack arg values
+        uint64_t mbus_bt_notify    = 0;
+        uint32_t mbus_jack_cmd     = 0;
+        uint32_t mbus_jack_val_off = 0xFF;
+        uint32_t mbus_jack_val_hp  = 0xFF;
+        for (uint64_t off = scan_start; off + 26 <= scan_end; off++) {
+            const volatile uint8_t *p = (const volatile uint8_t *)(base + off);
+            if (p[0] == 0x55 && p[1] == 0x48 && p[2] == 0x89 && p[3] == 0xE5 &&
+                p[4] == 0x48 && p[5] == 0x89 && p[6] == 0xF8 &&
+                p[7] == 0x89 && p[8] == 0xCA &&
+                p[9] == 0xBF && p[10] == 0x08 && p[11] == 0x00 && p[12] == 0x00 && p[13] == 0x00 &&
+                p[14] == 0x45 && p[15] == 0x31 && p[16] == 0xC0 &&
+                p[21] == 0xE9) {
+                mbus_bt_notify = base + off;
+                int32_t jrel = *(const volatile int32_t *)(p + 22);
+                uint64_t notify_ev = (base + off + 26) + (int64_t)jrel;
+                if ((notify_ev >> 48) == 0xFFFF) {
+                    // Step A: find bus=8 jump table `8D 41 FB` (leal -5(%rcx), %eax) -> `48 8D 35 disp32`
+                    // and locate the cmd (5..20) whose target sets `movw $7, %r11w` (66 41 BB 07 00)
+                    for (uint32_t k = 0xA0; k < 0x200; ++k) {
+                        const volatile uint8_t *q = (const volatile uint8_t *)(notify_ev + k);
+                        if (q[0] == 0x8D && q[1] == 0x41 && q[2] == 0xFB) {
+                            for (uint32_t s = 3; s < 32; ++s) {
+                                if (q[s] == 0x48 && q[s + 1] == 0x8D && q[s + 2] == 0x35) {
+                                    int32_t disp = *(const volatile int32_t *)(q + s + 3);
+                                    uint64_t tbl1 = (notify_ev + k + s + 7) + (int64_t)disp;
+                                    if ((tbl1 >> 48) == 0xFFFF) {
+                                        for (uint32_t i = 0; i < 16; ++i) {
+                                            int32_t ent = *(const volatile int32_t *)(tbl1 + i * 4);
+                                            uint64_t tgt = tbl1 + (int64_t)ent;
+                                            if ((tgt >> 48) == 0xFFFF) {
+                                                const volatile uint8_t *t = (const volatile uint8_t *)tgt;
+                                                if (t[0] == 0x66 && t[1] == 0x41 && t[2] == 0xBB &&
+                                                    t[3] == 0x07 && t[4] == 0x00) {
+                                                    mbus_jack_cmd = 5 + i;
+                                                    break;
+                                                }
+                                            }
+                                        }
+                                    }
+                                    break;
+                                }
+                            }
+                            if (mbus_jack_cmd) break;
+                        }
+                    }
+
+                    // Step B: find r11w=7 jack-type switch `83 E1 07` (andl $7, %ecx) -> `48 8D 05 disp32`
+                    // and read which value in [0..7] sets event=6 (unplugged) and event=7,type=1 (HP)
+                    for (uint32_t k = 0x400; k < 0x580; ++k) {
+                        const volatile uint8_t *q = (const volatile uint8_t *)(notify_ev + k);
+                        if (q[0] == 0x83 && q[1] == 0xE1 && q[2] == 0x07) {
+                            for (uint32_t s = 3; s < 24; ++s) {
+                                if (q[s] == 0x48 && q[s + 1] == 0x8D && q[s + 2] == 0x05) {
+                                    int32_t disp = *(const volatile int32_t *)(q + s + 3);
+                                    uint64_t tbl3 = (notify_ev + k + s + 7) + (int64_t)disp;
+                                    if ((tbl3 >> 48) == 0xFFFF) {
+                                        for (uint32_t j = 0; j < 8; ++j) {
+                                            int32_t ent = *(const volatile int32_t *)(tbl3 + j * 4);
+                                            uint64_t tgt = tbl3 + (int64_t)ent;
+                                            if ((tgt >> 48) != 0xFFFF) continue;
+                                            const volatile uint8_t *t = (const volatile uint8_t *)tgt;
+                                            // `41 C7 47 04 06 00 00 00` -> movl $6, 4(%r15) (JACK_DISCONNECTED)
+                                            if (t[0] == 0x41 && t[1] == 0xC7 && t[2] == 0x47 && t[3] == 0x04) {
+                                                uint32_t ev = *(const volatile uint32_t *)(t + 4);
+                                                uint32_t jt = (t[8] == 0x41 && t[9] == 0xC7 && t[10] == 0x47 && t[11] == 0x14)
+                                                              ? *(const volatile uint32_t *)(t + 12) : 0xFF;
+                                                if (ev == 6 && mbus_jack_val_off == 0xFF) mbus_jack_val_off = j;
+                                                if (ev == 7 && jt == 1 && mbus_jack_val_hp == 0xFF) mbus_jack_val_hp = j;
+                                            }
+                                        }
+                                    }
+                                    break;
+                                }
+                            }
+                            break;
+                        }
+                    }
+                }
+                break;
+            }
+        }
+
+        // Optional: locate jedi_set_volume_gain() so PS4 Quick Menu headphone volume
+        // writes its native gain byte into JediState for our virtual DS4 (conn_type == 3).
+        uint64_t vol_cmp3_patch  = 0;
+        uint64_t vol_test0_patch = 0;
+        uint64_t vol_je_patch    = 0;
+        uint8_t  vol_je_rel8     = 0;
+        uint32_t vol_flag_off    = 0;
+        uint32_t vol_hp_off      = 0;
+        for (uint64_t off = scan_start; off + 0x110 <= scan_end; off++) {
+            const volatile uint8_t *p = (const volatile uint8_t *)(base + off);
+            if (p[0] != 0x8A || p[1] != 0x43 || p[2] != 0x18) continue;
+            if (p[3] != 0x3C || (p[4] != 0x03 && p[4] != 0x02)) continue;
+            if (p[5] != 0x75 || p[6] != 0x2B) continue;
+            if (p[7] != 0x45 || p[8] != 0x31 || p[9] != 0xFF || p[10] != 0xEB || p[11] != 0x06) continue;
+            bool t_orig = (p[0x32] == 0x84 && p[0x33] == 0xC0 && p[0x34] == 0x74);
+            bool t_pat  = (p[0x32] == 0x3C && p[0x33] == 0x01 && p[0x34] == 0x75);
+            if (!t_orig && !t_pat) continue;
+
+            // Find `cmpl $0, off32(%rax); je/nop; testl %r13d, %r13d; je; addq $imm32, %rax`
+            for (uint32_t k = 0x78; k <= 0xA0; ++k) {
+                if (p[k] == 0x83 && p[k + 1] == 0xB8 && p[k + 6] == 0x00 &&
+                    ((p[k + 7] == 0x74) || (p[k + 7] == 0x90 && p[k + 8] == 0x90)) &&
+                    p[k + 9] == 0x45 && p[k + 10] == 0x85 && p[k + 11] == 0xED &&
+                    p[k + 12] == 0x74 && p[k + 14] == 0x48 && p[k + 15] == 0x05) {
+                    uint32_t vbase = *(const volatile uint32_t *)(p + k + 16);
+                    uint64_t je_addr = base + off + k + 7;
+                    uint8_t  rel8 = (p[k + 7] == 0x74) ? p[k + 8]
+                                                       : (uint8_t)((base + off + 0x12) - (je_addr + 2));
+                    // Find `80 48 [flag] 04 41 8A 4E 01 88 48 [hp]`
+                    for (uint32_t j = k + 24; j <= k + 0x80; ++j) {
+                        if (p[j] == 0x80 && p[j + 1] == 0x48 && p[j + 3] == 0x04 &&
+                            p[j + 4] == 0x41 && p[j + 5] == 0x8A && p[j + 6] == 0x4E && p[j + 7] == 0x01 &&
+                            p[j + 8] == 0x88 && p[j + 9] == 0x48) {
+                            vol_cmp3_patch  = base + off + 4;
+                            vol_test0_patch = base + off + 0x32;
+                            vol_je_patch    = je_addr;
+                            vol_je_rel8     = rel8;
+                            vol_flag_off    = vbase + p[j + 2];
+                            vol_hp_off      = vbase + p[j + 10];
+                            break;
+                        }
+                    }
+                    break;
+                }
+            }
+            if (vol_cmp3_patch) break;
+        }
+
+        req->info.kbase             = base;
+        req->info.patch_addr        = anchor + 13;
+        req->info.jedi_table        = jedi_table;
+        req->info.find_device       = find_device;
+        req->info.notify_status     = notify_status;
+        req->info.dev_state_off     = dev_state_off;
+        req->info.batt_off          = batt_off;
+        req->info.vaddr_bit62_patch = vaddr_bit62_patch;
+        req->info.mbus_bt_notify    = mbus_bt_notify;
+        req->info.mbus_jack_cmd     = mbus_jack_cmd;
+        req->info.mbus_jack_val_off = mbus_jack_val_off;
+        req->info.mbus_jack_val_hp  = mbus_jack_val_hp;
+        req->info.vol_cmp3_patch    = vol_cmp3_patch;
+        req->info.vol_test0_patch   = vol_test0_patch;
+        req->info.vol_je_patch      = vol_je_patch;
+        req->info.vol_je_rel8       = vol_je_rel8;
+        req->info.vol_flag_off      = vol_flag_off;
+        req->info.vol_hp_off        = vol_hp_off;
+        req->info.resolved          = true;
     }
 
     volatile uint8_t *patch = (volatile uint8_t *)req->info.patch_addr;
@@ -237,11 +412,14 @@ static int kernel_patch_jedi_battery(void *thread, struct BattPatchArgs *args) {
         return 0;
     }
 
-    if ((!req->restore && cur_patch) || (req->restore && cur_orig)) {
-        req->info.patched = !req->restore;
-        req->rc = 0;
-        return 0;
-    }
+    volatile uint8_t *vpatch = (volatile uint8_t *)req->info.vaddr_bit62_patch;
+    bool has_vpatch = (vpatch != NULL && (*vpatch == 0x40 || *vpatch == 0x00));
+
+    volatile uint8_t *vcmp  = (volatile uint8_t *)req->info.vol_cmp3_patch;
+    volatile uint8_t *vtst  = (volatile uint8_t *)req->info.vol_test0_patch;
+    volatile uint8_t *vje   = (volatile uint8_t *)req->info.vol_je_patch;
+    bool has_vol_patch = (vcmp != NULL && vtst != NULL && vje != NULL &&
+                          (*vcmp == 0x03 || *vcmp == 0x02));
 
     uint64_t flags, cr0;
     __asm__ volatile("pushfq; popq %0; cli; mov %%cr0, %1" : "=r"(flags), "=r"(cr0) :: "memory");
@@ -251,9 +429,21 @@ static int kernel_patch_jedi_battery(void *thread, struct BattPatchArgs *args) {
     if (req->restore) {
         patch[0] = 0x24;
         patch[1] = 0xFE;
+        if (has_vpatch) *vpatch = 0x40;
+        if (has_vol_patch) {
+            *vcmp   = 0x03;
+            vtst[0] = 0x84; vtst[1] = 0xC0; vtst[2] = 0x74;
+            vje[0]  = 0x74; vje[1]  = req->info.vol_je_rel8;
+        }
     } else {
         patch[0] = 0x90;
         patch[1] = 0x90;
+        if (has_vpatch) *vpatch = 0x00;
+        if (has_vol_patch) {
+            *vcmp   = 0x02;
+            vtst[0] = 0x3C; vtst[1] = 0x01; vtst[2] = 0x75;
+            vje[0]  = 0x90; vje[1]  = 0x90;
+        }
     }
 
     __asm__ volatile("mov %0, %%cr0; pushq %1; popfq" :: "r"(cr0), "r"(flags) : "memory", "cc");
@@ -320,6 +510,76 @@ static int kernel_write_jedi_battery(void *thread, struct BattWriteArgs *args) {
     return 0;
 }
 
+struct JackNotifyReq {
+    VPadBattKernel info;
+    uint64_t       bt_addr;
+    uint32_t       jack_type;
+    int            rc;
+};
+
+struct JackNotifyArgs {
+    void                 *function;
+    struct JackNotifyReq *request;
+};
+
+typedef int (*mbus_bt_notify_t)(uint64_t bt_addr, uint32_t cmd, uint32_t unused, uint32_t jack_type);
+
+static int kernel_notify_mbus_jack(void *thread, struct JackNotifyArgs *args) {
+    (void)thread;
+    if (!args || !args->request) return 22;
+    struct JackNotifyReq *req = args->request;
+    if (!req->info.resolved || !req->info.mbus_bt_notify || !req->info.mbus_jack_cmd) {
+        req->rc = -1;
+        return 0;
+    }
+    mbus_bt_notify_t fn = (mbus_bt_notify_t)req->info.mbus_bt_notify;
+    req->rc = fn(req->bt_addr, req->info.mbus_jack_cmd, 0, req->jack_type);
+    return 0;
+}
+
+struct HpVolReq {
+    VPadBattKernel info;
+    int            dev_id;
+    uint8_t        hp_vol;
+    uint8_t        changed;
+    int            rc;
+};
+
+struct HpVolArgs {
+    void            *function;
+    struct HpVolReq *request;
+};
+
+static int kernel_read_jedi_hp_vol(void *thread, struct HpVolArgs *args) {
+    (void)thread;
+    if (!args || !args->request) return 22;
+    struct HpVolReq *req = args->request;
+    if (!req->info.resolved || !req->info.find_device || !req->info.jedi_table ||
+        !req->info.vol_flag_off || !req->info.vol_hp_off) {
+        req->rc = -1;
+        return 0;
+    }
+    jedi_find_device_t find_dev = (jedi_find_device_t)req->info.find_device;
+    uint8_t *dev = (uint8_t *)find_dev(req->dev_id, (void *)req->info.jedi_table, 16);
+    if (!dev || ((uint64_t)dev >> 48) != 0xFFFF || dev[0x18] != 3) {
+        req->rc = -2;
+        return 0;
+    }
+    uint8_t *state = *(uint8_t **)(dev + req->info.dev_state_off);
+    if (!state || ((uint64_t)state >> 48) != 0xFFFF) {
+        req->rc = -3;
+        return 0;
+    }
+    uint8_t flags = *(volatile uint8_t *)(state + req->info.vol_flag_off);
+    if (flags & 0x04) {
+        req->hp_vol  = *(volatile uint8_t *)(state + req->info.vol_hp_off);
+        req->changed = 1;
+        *(volatile uint8_t *)(state + req->info.vol_flag_off) = (uint8_t)(flags & ~0x04);
+    }
+    req->rc = 0;
+    return 0;
+}
+
 static void vpad_battery_patch_apply(int restore) {
     if (restore && !s_batt_kern.resolved) return;
     if (!restore && s_batt_kern.patched) return;
@@ -331,15 +591,57 @@ static void vpad_battery_patch_apply(int restore) {
     long ret = daemon_syscall(11 /* SYS_KEXEC */, (long)kernel_patch_jedi_battery, (long)&req, 0);
     if (ret == 0 && req.rc == 0) {
         s_batt_kern = req.info;
-        daemon_log(LOG_LEVEL_INFO, "vpad: Kernel battery patch (restore=%d) ok (patch=+0x%llX table=+0x%llX notify=+0x%llX state=0x%X batt=0x%X)",
+        daemon_log(LOG_LEVEL_INFO,
+                   "vpad: Kernel HID patch (restore=%d) ok (batt=+0x%llX vaddr=+0x%llX mbus_bt=+0x%llX jack_cmd=%u off=%u hp=%u vol=+0x%llX hp_off=0x%X)",
                    restore,
                    (unsigned long long)(s_batt_kern.patch_addr - s_batt_kern.kbase),
-                   (unsigned long long)(s_batt_kern.jedi_table - s_batt_kern.kbase),
-                   s_batt_kern.notify_status ? (unsigned long long)(s_batt_kern.notify_status - s_batt_kern.kbase) : 0ULL,
-                   s_batt_kern.dev_state_off, s_batt_kern.batt_off);
+                   s_batt_kern.vaddr_bit62_patch ? (unsigned long long)(s_batt_kern.vaddr_bit62_patch - s_batt_kern.kbase) : 0ULL,
+                   s_batt_kern.mbus_bt_notify ? (unsigned long long)(s_batt_kern.mbus_bt_notify - s_batt_kern.kbase) : 0ULL,
+                   s_batt_kern.mbus_jack_cmd, s_batt_kern.mbus_jack_val_off, s_batt_kern.mbus_jack_val_hp,
+                   s_batt_kern.vol_cmp3_patch ? (unsigned long long)(s_batt_kern.vol_cmp3_patch - s_batt_kern.kbase) : 0ULL,
+                   s_batt_kern.vol_hp_off);
     } else {
-        daemon_log(LOG_LEVEL_WARN, "vpad: Kernel battery patch (restore=%d) skipped (ret=%ld rc=%d)", restore, ret, req.rc);
+        daemon_log(LOG_LEVEL_WARN, "vpad: Kernel HID patch (restore=%d) skipped (ret=%ld rc=%d)", restore, ret, req.rc);
     }
+}
+
+int vpad_set_jack_slot(int slot, uint8_t jack_type) {
+    if (slot < 0 || slot >= VPAD_MAX_SLOTS || !g_slots[slot].active || g_slots[slot].handle < 0) {
+        return -1;
+    }
+    if (!s_batt_kern.patched || !s_batt_kern.mbus_bt_notify || !s_batt_kern.mbus_jack_cmd ||
+        s_batt_kern.mbus_jack_val_off == 0xFF || s_batt_kern.mbus_jack_val_hp == 0xFF) return -1;
+
+    VPadSlotState *s = &g_slots[slot];
+    if (s->last_jack_type == jack_type) return 0;
+
+    struct JackNotifyReq req;
+    memset(&req, 0, sizeof(req));
+    req.info      = s_batt_kern;
+    req.bt_addr   = (uint64_t)(uint32_t)s->handle;
+    req.jack_type = jack_type ? s_batt_kern.mbus_jack_val_hp : s_batt_kern.mbus_jack_val_off;
+
+    if (jack_type) {
+        uint64_t ds_mac = bt_driver_get_mac_for_slot(slot);
+        bt_audio_set_target(req.bt_addr, ds_mac, true);
+    }
+
+    long ret = daemon_syscall(11 /* SYS_KEXEC */, (long)kernel_notify_mbus_jack, (long)&req, 0);
+    if (ret == 0 && req.rc >= 0) {
+        s->last_jack_type = jack_type;
+        if (!jack_type) {
+            bt_audio_set_target(0, 0, false);
+        }
+        daemon_log(LOG_LEVEL_INFO, "vpad: Slot %d (bt_id=0x%llX) native MBus jack -> %u (rc=%d)",
+                   slot, (unsigned long long)req.bt_addr, (unsigned)jack_type, req.rc);
+        return 0;
+    }
+    if (jack_type) {
+        bt_audio_set_target(0, 0, false);
+    }
+    daemon_log(LOG_LEVEL_WARN, "vpad: Slot %d native MBus jack -> %u failed (ret=%ld rc=%d)",
+               slot, (unsigned)jack_type, ret, req.rc);
+    return -1;
 }
 
 int vpad_set_battery_slot(int slot, uint8_t charge_status, uint8_t battery_pct) {
@@ -633,6 +935,9 @@ void vpad_slot_close(int slot) {
     if (slot < 0 || slot >= VPAD_MAX_SLOTS || !g_slots[slot].active) return;
 
     int handle = g_slots[slot].handle;
+    if (g_slots[slot].last_jack_type != 0) {
+        vpad_set_jack_slot(slot, 0);
+    }
     daemon_log(LOG_LEVEL_INFO, "vpad: Closing Slot %d (handle=0x%X)", slot, handle);
 
     if (handle >= 0) {
@@ -809,6 +1114,21 @@ void vpad_poll_rumble(void) {
                 color[2] = (uint8_t)(cb / 6);
             }
             bt_driver_send_rumble_slot(i, lg, sm, color, brightness);
+        }
+
+        // Poll native PS4 Quick Menu Volume Control (Headphones) when 3.5mm jack is plugged in
+        static uint64_t s_last_vol_poll_us = 0;
+        if (g_slots[i].last_jack_type != 0 && s_batt_kern.patched && s_batt_kern.vol_hp_off &&
+            (now - s_last_vol_poll_us >= 25000ULL)) {
+            s_last_vol_poll_us = now;
+            struct HpVolReq vreq;
+            memset(&vreq, 0, sizeof(vreq));
+            vreq.info   = s_batt_kern;
+            vreq.dev_id = g_slots[i].handle;
+            if (daemon_syscall(11 /* SYS_KEXEC */, (long)kernel_read_jedi_hp_vol, (long)&vreq, 0) == 0 &&
+                vreq.rc == 0 && vreq.changed) {
+                bt_audio_set_volume(vreq.hp_vol);
+            }
         }
     }
 }

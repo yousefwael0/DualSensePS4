@@ -93,6 +93,15 @@ uint64_t daemon_sys_time_us(void) {
     return (uint64_t)ts.sec * 1000000ULL + (uint64_t)ts.nsec / 1000ULL;
 }
 
+uint64_t daemon_sys_time_ns(void) {
+    struct {
+        int64_t sec;
+        long nsec;
+    } ts;
+    daemon_syscall(232, 4 /* CLOCK_MONOTONIC */, &ts);
+    return (uint64_t)ts.sec * 1000000000ULL + (uint64_t)ts.nsec;
+}
+
 uint64_t sceKernelGetProcessTime(void) {
     return daemon_sys_time_us();
 }
@@ -151,49 +160,64 @@ typedef struct {
 
 typedef int (*sceKernelSendNotificationRequest_t)(int, KernelNotificationRequest*, size_t, int);
 typedef int (*scePthreadCreate_t)(void*, const void*, void* (*)(void*), void*, const char*);
+typedef int (*scePthreadJoin_t)(void*, void**);
+typedef int (*scePthreadSetprio_t)(void*, int);
 
 static int s_hKernel = 0;
 static sceKernelSendNotificationRequest_t p_send_notif = NULL;
 static scePthreadCreate_t p_pthread_create = NULL;
+static scePthreadJoin_t p_pthread_join = NULL;
+static scePthreadSetprio_t p_pthread_setprio = NULL;
 
 void daemon_kernel_init(void) {
     if (s_hKernel != 0 && p_send_notif != NULL && p_pthread_create != NULL) return;
 
-    // 1. Try loading libkernel
-    int h = 0;
-    daemon_sys_load_prx("/system/common/lib/libkernel.sprx", &h);
-    if (h == 0) daemon_sys_load_prx("libkernel.sprx", &h);
-    if (h == 0) daemon_sys_load_prx("/system/common/lib/libkernel_sys.sprx", &h);
-    if (h == 0) daemon_sys_load_prx("libkernel_sys.sprx", &h);
-
-    if (h != 0) {
-        s_hKernel = h;
-        daemon_sys_dlsym(s_hKernel, "sceKernelSendNotificationRequest", (void**)&p_send_notif);
-        daemon_sys_dlsym(s_hKernel, "scePthreadCreate", (void**)&p_pthread_create);
-    }
-
-    // 2. Fallback: query loaded module list via syscall 592
-    if (!p_send_notif || !p_pthread_create) {
-        int handles[64];
-        int count = 0;
-        if (daemon_syscall(592, handles, 64, &count) == 0 && count > 0) {
-            for (int i = 0; i < count; i++) {
-                if (!p_send_notif) {
-                    daemon_sys_dlsym(handles[i], "sceKernelSendNotificationRequest", (void**)&p_send_notif);
-                }
-                if (!p_pthread_create) {
-                    daemon_sys_dlsym(handles[i], "scePthreadCreate", (void**)&p_pthread_create);
-                }
-                if (p_send_notif && p_pthread_create) {
-                    s_hKernel = handles[i];
+    // 1. Reuse the host process's already-loaded libkernel (never load a duplicate copy,
+    //    otherwise scePthreadCreate crashes due to uninitialized thread state).
+    uint32_t handles[256];
+    size_t count = 0;
+    if (daemon_syscall(592, handles, (size_t)256, &count) == 0 && count > 0) {
+        if (count > 256) count = 256;
+        for (size_t i = 0; i < count; i++) {
+            int h = (int)handles[i];
+            scePthreadCreate_t pc = NULL;
+            scePthreadJoin_t pj = NULL;
+            if (daemon_sys_dlsym(h, "scePthreadCreate", (void**)&pc) == 0 &&
+                daemon_sys_dlsym(h, "scePthreadJoin", (void**)&pj) == 0) {
+                s_hKernel = h;
+                p_pthread_create = pc;
+                p_pthread_join = pj;
+                daemon_sys_dlsym(h, "scePthreadSetprio", (void**)&p_pthread_setprio);
+                daemon_sys_dlsym(h, "sceKernelSendNotificationRequest", (void**)&p_send_notif);
+                break;
+            }
+        }
+        if (!p_send_notif) {
+            for (size_t i = 0; i < count; i++) {
+                if (daemon_sys_dlsym((int)handles[i], "sceKernelSendNotificationRequest", (void**)&p_send_notif) == 0) {
                     break;
                 }
             }
         }
     }
 
-    daemon_log(LOG_LEVEL_INFO, "Kernel Subsystem: s_hKernel=0x%X, notif=%p, pthread=%p",
-               s_hKernel, p_send_notif, p_pthread_create);
+    // 2. Fallback: load libkernel only if not found in host module list
+    if (!p_send_notif || !p_pthread_create) {
+        int h = 0;
+        daemon_sys_load_prx("/system/common/lib/libkernel.sprx", &h);
+        if (h == 0) daemon_sys_load_prx("libkernel.sprx", &h);
+        if (h == 0) daemon_sys_load_prx("/system/common/lib/libkernel_sys.sprx", &h);
+        if (h == 0) daemon_sys_load_prx("libkernel_sys.sprx", &h);
+        if (h != 0) {
+            if (!s_hKernel) s_hKernel = h;
+            if (!p_send_notif) daemon_sys_dlsym(h, "sceKernelSendNotificationRequest", (void**)&p_send_notif);
+            if (!p_pthread_create) daemon_sys_dlsym(h, "scePthreadCreate", (void**)&p_pthread_create);
+            if (!p_pthread_join) daemon_sys_dlsym(h, "scePthreadJoin", (void**)&p_pthread_join);
+        }
+    }
+
+    daemon_log(LOG_LEVEL_INFO, "Kernel Subsystem: s_hKernel=0x%X, notif=%p, pthread=%p, join=%p",
+               s_hKernel, (void*)p_send_notif, (void*)p_pthread_create, (void*)p_pthread_join);
 }
 
 int daemon_kernel_get_handle(void) {
@@ -218,4 +242,16 @@ int daemon_kernel_thread_create(void *out_thread, void *(*func)(void*), void *ar
     daemon_kernel_init();
     if (!p_pthread_create) return -1;
     return p_pthread_create(out_thread, NULL, func, arg, name);
+}
+
+int daemon_kernel_thread_join(void *thread) {
+    daemon_kernel_init();
+    if (!p_pthread_join || !thread) return -1;
+    return p_pthread_join(thread, NULL);
+}
+
+int daemon_kernel_thread_setprio(void *thread, int prio) {
+    daemon_kernel_init();
+    if (!p_pthread_setprio || !thread) return -1;
+    return p_pthread_setprio(thread, prio);
 }

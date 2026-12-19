@@ -20,6 +20,7 @@ int daemon_sys_mkdir(const char *path, int mode);
 int daemon_sys_nanosleep(uint64_t ns);
 int daemon_sys_usleep(uint32_t us);
 uint64_t daemon_sys_time_us(void);
+uint64_t daemon_sys_time_ns(void);
 int daemon_sys_load_prx(const char *name, int *out_handle);
 int daemon_sys_dlsym(int handle, const char *symbol, void **out_addr);
 
@@ -28,6 +29,8 @@ void daemon_kernel_init(void);
 int daemon_kernel_get_handle(void);
 int daemon_kernel_notify(const char *message);
 int daemon_kernel_thread_create(void *out_thread, void *(*func)(void*), void *arg, const char *name);
+int daemon_kernel_thread_join(void *thread);
+int daemon_kernel_thread_setprio(void *thread, int prio);
 
 #ifdef __cplusplus
 }

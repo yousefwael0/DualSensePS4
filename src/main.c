@@ -4,12 +4,13 @@
 
 #include "vpad.h"
 #include "bt_driver.h"
+#include "bt_audio.h"
 #include "log.h"
 #include "daemon_syscalls.h"
 #include <stdbool.h>
 #include <stdint.h>
 
-#define DUALSENSEPS4_VERSION "1.1.0"
+#define DUALSENSEPS4_VERSION "1.2.0"
 
 static volatile bool g_running = true;
 
@@ -37,6 +38,8 @@ int main(int argc, char *argv[]) {
         daemon_log_close();
         return -1;
     }
+
+    bt_audio_init();
 
     daemon_notify("DualSensePS4 Active");
     daemon_log(LOG_LEVEL_INFO, "=== Ready - Entering DualSense BT Loop (250 Hz) ===");
@@ -82,6 +85,7 @@ int main(int argc, char *argv[]) {
     }
 
     daemon_log(LOG_LEVEL_INFO, "Shutting down DualSensePS4...");
+    bt_audio_shutdown();
     bt_driver_shutdown();
     vpad_shutdown();
     daemon_log_close();
