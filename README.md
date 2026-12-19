@@ -30,7 +30,7 @@ I went for a different approach of perfecting only the DualSense to provide as c
 
 ## Install/Update on PS4 (GoldHEN)
 
-1. Copy `bin/dualsenseps4.bin` to `/data/payloads/dualsenseps4.bin` on your PS4.
+1. Download `dualsenseps4.bin` from [Releases](https://github.com/yousefwael0/DualSensePS4/releases/latest) (or compile it yourself) and copy it to `/data/payloads/dualsenseps4.bin` on your PS4.
 2. Add `/data/payloads/dualsenseps4.bin` to `/data/GoldHEN/payloads.ini` (or enable AutoRun in GoldHEN Settings).
 3. Pair your DualSense once in **PS4 Settings > Devices > Bluetooth Devices** (hold **Create + PS** until it flashes).
 
