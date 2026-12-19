@@ -17,3 +17,6 @@ compile_commands.json
 # OS files
 Thumbs.db
 .DS_Store
+
+#AI
+.agents
