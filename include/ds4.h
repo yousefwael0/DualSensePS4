@@ -51,35 +51,4 @@
 #define DS4_TRIGGER_MIN     0
 #define DS4_TRIGGER_MAX     255
 
-/*
- * D-Pad direction enum (for conversion utilities)
- */
-typedef enum {
-    DS4_DPAD_N      = 0,    // North (Up)
-    DS4_DPAD_NE     = 1,    // North-East
-    DS4_DPAD_E      = 2,    // East (Right)
-    DS4_DPAD_SE     = 3,    // South-East
-    DS4_DPAD_S      = 4,    // South (Down)
-    DS4_DPAD_SW     = 5,    // South-West
-    DS4_DPAD_W      = 6,    // West (Left)
-    DS4_DPAD_NW     = 7,    // North-West
-    DS4_DPAD_NONE   = 8     // Released/Neutral
-} Ds4DpadDirection;
-
-/*
- * Convert D-pad bits to button flags
- * Input: 4-bit D-pad (bit0=up, bit1=down, bit2=left, bit3=right)
- * Output: OrbisPadButton flags
- */
-static inline uint32_t dpad_bits_to_buttons(uint8_t dpad_bits) {
-    uint32_t buttons = 0;
-
-    if (dpad_bits & 0x01) buttons |= DS4_BUTTON_DPAD_UP;
-    if (dpad_bits & 0x02) buttons |= DS4_BUTTON_DPAD_DOWN;
-    if (dpad_bits & 0x04) buttons |= DS4_BUTTON_DPAD_LEFT;
-    if (dpad_bits & 0x08) buttons |= DS4_BUTTON_DPAD_RIGHT;
-
-    return buttons;
-}
-
 #endif // DS4_H

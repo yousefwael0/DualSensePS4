@@ -4,13 +4,14 @@
 
 #include "vpad.h"
 #include "bt_driver.h"
-#include "bt_audio.h"
 #include "log.h"
 #include "daemon_syscalls.h"
 #include "ds4.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+
+#define RING0_FN __attribute__((target("general-regs-only")))
 
 typedef struct {
     uint32_t size;
@@ -66,12 +67,12 @@ typedef struct {
     uint8_t last_brightness;
     bool has_sent_output;
     uint64_t last_rumble_send_us;
-    int stop_retries_remaining;
     int assigned_slot;
     uint8_t last_batt_status;
     uint8_t last_batt_pct;
     bool has_set_battery;
     uint8_t last_jack_type;
+    uint64_t last_vol_poll_us;
 } VPadSlotState;
 
 static VPadSlotState g_slots[VPAD_MAX_SLOTS];
@@ -129,7 +130,7 @@ struct BattPatchArgs {
     struct BattPatchReq *request;
 };
 
-static int kernel_patch_jedi_battery(void *thread, struct BattPatchArgs *args) {
+RING0_FN static int kernel_patch_jedi_battery(void *thread, struct BattPatchArgs *args) {
     (void)thread;
     if (!args || !args->request) return 22;
     struct BattPatchReq *req = args->request;
@@ -468,7 +469,7 @@ struct BattWriteArgs {
 typedef void *(*jedi_find_device_t)(int dev_id, void *table, int count);
 typedef int (*jedi_notify_status_t)(void *dev, int event_type, void *arg);
 
-static int kernel_write_jedi_battery(void *thread, struct BattWriteArgs *args) {
+RING0_FN static int kernel_write_jedi_battery(void *thread, struct BattWriteArgs *args) {
     (void)thread;
     if (!args || !args->request) return 22;
     struct BattWriteReq *req = args->request;
@@ -524,7 +525,7 @@ struct JackNotifyArgs {
 
 typedef int (*mbus_bt_notify_t)(uint64_t bt_addr, uint32_t cmd, uint32_t unused, uint32_t jack_type);
 
-static int kernel_notify_mbus_jack(void *thread, struct JackNotifyArgs *args) {
+RING0_FN static int kernel_notify_mbus_jack(void *thread, struct JackNotifyArgs *args) {
     (void)thread;
     if (!args || !args->request) return 22;
     struct JackNotifyReq *req = args->request;
@@ -550,7 +551,7 @@ struct HpVolArgs {
     struct HpVolReq *request;
 };
 
-static int kernel_read_jedi_hp_vol(void *thread, struct HpVolArgs *args) {
+RING0_FN static int kernel_read_jedi_hp_vol(void *thread, struct HpVolArgs *args) {
     (void)thread;
     if (!args || !args->request) return 22;
     struct HpVolReq *req = args->request;
@@ -605,6 +606,13 @@ static void vpad_battery_patch_apply(int restore) {
     }
 }
 
+uint64_t vpad_get_bt_id_slot(int slot) {
+    if (slot < 0 || slot >= VPAD_MAX_SLOTS || !g_slots[slot].active || g_slots[slot].handle < 0) {
+        return 0;
+    }
+    return (uint64_t)(uint32_t)g_slots[slot].handle;
+}
+
 int vpad_set_jack_slot(int slot, uint8_t jack_type) {
     if (slot < 0 || slot >= VPAD_MAX_SLOTS || !g_slots[slot].active || g_slots[slot].handle < 0) {
         return -1;
@@ -621,23 +629,12 @@ int vpad_set_jack_slot(int slot, uint8_t jack_type) {
     req.bt_addr   = (uint64_t)(uint32_t)s->handle;
     req.jack_type = jack_type ? s_batt_kern.mbus_jack_val_hp : s_batt_kern.mbus_jack_val_off;
 
-    if (jack_type) {
-        uint64_t ds_mac = bt_driver_get_mac_for_slot(slot);
-        bt_audio_set_target(req.bt_addr, ds_mac, true);
-    }
-
     long ret = daemon_syscall(11 /* SYS_KEXEC */, (long)kernel_notify_mbus_jack, (long)&req, 0);
     if (ret == 0 && req.rc >= 0) {
         s->last_jack_type = jack_type;
-        if (!jack_type) {
-            bt_audio_set_target(0, 0, false);
-        }
         daemon_log(LOG_LEVEL_INFO, "vpad: Slot %d (bt_id=0x%llX) native MBus jack -> %u (rc=%d)",
                    slot, (unsigned long long)req.bt_addr, (unsigned)jack_type, req.rc);
         return 0;
-    }
-    if (jack_type) {
-        bt_audio_set_target(0, 0, false);
     }
     daemon_log(LOG_LEVEL_WARN, "vpad: Slot %d native MBus jack -> %u failed (ret=%ld rc=%d)",
                slot, (unsigned)jack_type, ret, req.rc);
@@ -688,7 +685,7 @@ struct ElevateArgs {
     int rc;
 };
 
-static int kernel_elevate_ucred(void *thread, struct ElevateArgs *args) {
+RING0_FN static int kernel_elevate_ucred(void *thread, struct ElevateArgs *args) {
     if (!thread || !args) return 22;
     uint8_t *td = (uint8_t *)thread;
     uint8_t *proc = *(uint8_t **)(td + 8);
@@ -700,18 +697,21 @@ static int kernel_elevate_ucred(void *thread, struct ElevateArgs *args) {
         if (!ucred || ((uint64_t)ucred >> 48) != 0xFFFF) return 3;
     }
 
-    uint64_t *authid_ptr = (uint64_t *)(ucred + 0x58);
-    uint64_t *caps_ptr   = (uint64_t *)(ucred + 0x60);
-    uint8_t  *attr_ptr   = (uint8_t *)(ucred + 0x83);
+    volatile uint64_t *authid_ptr = (volatile uint64_t *)(ucred + 0x58);
+    volatile uint64_t *caps_ptr   = (volatile uint64_t *)(ucred + 0x60);
+    volatile uint8_t  *attr_ptr   = (volatile uint8_t *)(ucred + 0x83);
+    volatile uint64_t *orig_caps  = (volatile uint64_t *)args->original_caps;
 
     if (args->restore) {
         if (args->original_authid != 0) {
             *authid_ptr = args->original_authid;
-            memcpy(caps_ptr, args->original_caps, 16);
+            caps_ptr[0] = orig_caps[0];
+            caps_ptr[1] = orig_caps[1];
         }
     } else {
         args->original_authid = *authid_ptr;
-        memcpy(args->original_caps, caps_ptr, 16);
+        orig_caps[0] = caps_ptr[0];
+        orig_caps[1] = caps_ptr[1];
         if (args->target_authid != 0) {
             *authid_ptr = args->target_authid;
         }
@@ -1059,10 +1059,6 @@ void vpad_poll_rumble(void) {
         uint8_t cb = setting[7];
         uint8_t brightness = (setting[12] <= 2) ? setting[12] : 0;
 
-        if (lg > 0 || sm > 0) {
-            g_slots[i].stop_retries_remaining = 0;
-        }
-
         bool rumble_changed = !g_slots[i].has_sent_output ||
                               (lg != g_slots[i].last_rumble_lg || sm != g_slots[i].last_rumble_sm);
         bool color_changed  = !g_slots[i].has_sent_output ||
@@ -1075,14 +1071,8 @@ void vpad_poll_rumble(void) {
         if (rumble_changed) {
             if (lg == 0 && sm == 0) {
                 should_send = true;
-                g_slots[i].stop_retries_remaining = g_slots[i].has_sent_output ? 3 : 0;
             } else if (!g_slots[i].has_sent_output || (now - g_slots[i].last_rumble_send_us >= 15000ULL)) {
                 should_send = true;
-            }
-        } else if (lg == 0 && sm == 0 && g_slots[i].stop_retries_remaining > 0) {
-            if (now - g_slots[i].last_rumble_send_us >= 50000ULL) {
-                should_send = true;
-                g_slots[i].stop_retries_remaining--;
             }
         } else if (color_changed) {
             if (!g_slots[i].has_sent_output || (now - g_slots[i].last_rumble_send_us >= 20000ULL)) {
@@ -1117,17 +1107,16 @@ void vpad_poll_rumble(void) {
         }
 
         // Poll native PS4 Quick Menu Volume Control (Headphones) when 3.5mm jack is plugged in
-        static uint64_t s_last_vol_poll_us = 0;
         if (g_slots[i].last_jack_type != 0 && s_batt_kern.patched && s_batt_kern.vol_hp_off &&
-            (now - s_last_vol_poll_us >= 25000ULL)) {
-            s_last_vol_poll_us = now;
+            (now - g_slots[i].last_vol_poll_us >= 25000ULL)) {
+            g_slots[i].last_vol_poll_us = now;
             struct HpVolReq vreq;
             memset(&vreq, 0, sizeof(vreq));
             vreq.info   = s_batt_kern;
             vreq.dev_id = g_slots[i].handle;
             if (daemon_syscall(11 /* SYS_KEXEC */, (long)kernel_read_jedi_hp_vol, (long)&vreq, 0) == 0 &&
                 vreq.rc == 0 && vreq.changed) {
-                bt_audio_set_volume(vreq.hp_vol);
+                bt_driver_set_hp_volume_slot(i, vreq.hp_vol);
             }
         }
     }

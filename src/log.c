@@ -12,8 +12,21 @@
 
 #define DAEMON_LOG_PATH_PRIMARY  "/data/dualsenseps4/dualsenseps4.log"
 #define DAEMON_LOG_PATH_FALLBACK "/user/data/dualsenseps4/dualsenseps4.log"
+#define DAEMON_LOG_MAX_BYTES     (256 * 1024)
+#define SYS_LSEEK                478
 
 static int g_log_fd = -1;
+
+static int open_log_with_cap(const char *path) {
+    int fd = daemon_sys_open(path, O_WRONLY | O_CREAT | O_APPEND, 0666);
+    if (fd < 0) return -1;
+    long sz = daemon_syscall(SYS_LSEEK, fd, 0, 2 /* SEEK_END */);
+    if (sz > DAEMON_LOG_MAX_BYTES) {
+        daemon_sys_close(fd);
+        fd = daemon_sys_open(path, O_WRONLY | O_CREAT | O_TRUNC, 0666);
+    }
+    return fd;
+}
 
 void daemon_log_init(void) {
     if (g_log_fd < 0) {
@@ -23,9 +36,9 @@ void daemon_log_init(void) {
         daemon_sys_mkdir("/user/data", 0777);
         daemon_sys_mkdir("/user/data/dualsenseps4", 0777);
 
-        g_log_fd = daemon_sys_open(DAEMON_LOG_PATH_PRIMARY, O_WRONLY | O_CREAT | O_APPEND, 0666);
+        g_log_fd = open_log_with_cap(DAEMON_LOG_PATH_PRIMARY);
         if (g_log_fd < 0) {
-            g_log_fd = daemon_sys_open(DAEMON_LOG_PATH_FALLBACK, O_WRONLY | O_CREAT | O_APPEND, 0666);
+            g_log_fd = open_log_with_cap(DAEMON_LOG_PATH_FALLBACK);
         }
     }
 }

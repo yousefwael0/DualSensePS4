@@ -31,6 +31,15 @@ int daemon_kernel_notify(const char *message);
 int daemon_kernel_thread_create(void *out_thread, void *(*func)(void*), void *arg, const char *name);
 int daemon_kernel_thread_join(void *thread);
 int daemon_kernel_thread_setprio(void *thread, int prio);
+int daemon_kernel_mutex_init(void **out_mtx, const char *name);
+void daemon_kernel_mutex_destroy(void **mtx);
+int daemon_kernel_mutex_lock(void **mtx);
+int daemon_kernel_mutex_unlock(void **mtx);
+int daemon_kernel_cond_init(void **out_cond, const char *name);
+void daemon_kernel_cond_destroy(void **cond);
+int daemon_kernel_cond_wait(void **cond, void **mtx);
+int daemon_kernel_cond_timedwait(void **cond, void **mtx, uint32_t timeout_us);
+int daemon_kernel_cond_signal(void **cond);
 
 #ifdef __cplusplus
 }

@@ -162,12 +162,43 @@ typedef int (*sceKernelSendNotificationRequest_t)(int, KernelNotificationRequest
 typedef int (*scePthreadCreate_t)(void*, const void*, void* (*)(void*), void*, const char*);
 typedef int (*scePthreadJoin_t)(void*, void**);
 typedef int (*scePthreadSetprio_t)(void*, int);
+typedef int (*scePthreadMutexInit_t)(void**, const void*, const char*);
+typedef int (*scePthreadMutexDestroy_t)(void**);
+typedef int (*scePthreadMutexLock_t)(void**);
+typedef int (*scePthreadMutexUnlock_t)(void**);
+typedef int (*scePthreadCondInit_t)(void**, const void*, const char*);
+typedef int (*scePthreadCondDestroy_t)(void**);
+typedef int (*scePthreadCondWait_t)(void**, void**);
+typedef int (*scePthreadCondTimedwait_t)(void**, void**, uint32_t);
+typedef int (*scePthreadCondSignal_t)(void**);
 
 static int s_hKernel = 0;
 static sceKernelSendNotificationRequest_t p_send_notif = NULL;
 static scePthreadCreate_t p_pthread_create = NULL;
 static scePthreadJoin_t p_pthread_join = NULL;
 static scePthreadSetprio_t p_pthread_setprio = NULL;
+static scePthreadMutexInit_t p_mtx_init = NULL;
+static scePthreadMutexDestroy_t p_mtx_destroy = NULL;
+static scePthreadMutexLock_t p_mtx_lock = NULL;
+static scePthreadMutexUnlock_t p_mtx_unlock = NULL;
+static scePthreadCondInit_t p_cond_init = NULL;
+static scePthreadCondDestroy_t p_cond_destroy = NULL;
+static scePthreadCondWait_t p_cond_wait = NULL;
+static scePthreadCondTimedwait_t p_cond_timedwait = NULL;
+static scePthreadCondSignal_t p_cond_signal = NULL;
+
+static void resolve_sync_syms(int h) {
+    if (!h) return;
+    if (!p_mtx_init)      daemon_sys_dlsym(h, "scePthreadMutexInit", (void**)&p_mtx_init);
+    if (!p_mtx_destroy)   daemon_sys_dlsym(h, "scePthreadMutexDestroy", (void**)&p_mtx_destroy);
+    if (!p_mtx_lock)      daemon_sys_dlsym(h, "scePthreadMutexLock", (void**)&p_mtx_lock);
+    if (!p_mtx_unlock)    daemon_sys_dlsym(h, "scePthreadMutexUnlock", (void**)&p_mtx_unlock);
+    if (!p_cond_init)     daemon_sys_dlsym(h, "scePthreadCondInit", (void**)&p_cond_init);
+    if (!p_cond_destroy)  daemon_sys_dlsym(h, "scePthreadCondDestroy", (void**)&p_cond_destroy);
+    if (!p_cond_wait)     daemon_sys_dlsym(h, "scePthreadCondWait", (void**)&p_cond_wait);
+    if (!p_cond_timedwait) daemon_sys_dlsym(h, "scePthreadCondTimedwait", (void**)&p_cond_timedwait);
+    if (!p_cond_signal)   daemon_sys_dlsym(h, "scePthreadCondSignal", (void**)&p_cond_signal);
+}
 
 void daemon_kernel_init(void) {
     if (s_hKernel != 0 && p_send_notif != NULL && p_pthread_create != NULL) return;
@@ -189,6 +220,7 @@ void daemon_kernel_init(void) {
                 p_pthread_join = pj;
                 daemon_sys_dlsym(h, "scePthreadSetprio", (void**)&p_pthread_setprio);
                 daemon_sys_dlsym(h, "sceKernelSendNotificationRequest", (void**)&p_send_notif);
+                resolve_sync_syms(h);
                 break;
             }
         }
@@ -213,6 +245,7 @@ void daemon_kernel_init(void) {
             if (!p_send_notif) daemon_sys_dlsym(h, "sceKernelSendNotificationRequest", (void**)&p_send_notif);
             if (!p_pthread_create) daemon_sys_dlsym(h, "scePthreadCreate", (void**)&p_pthread_create);
             if (!p_pthread_join) daemon_sys_dlsym(h, "scePthreadJoin", (void**)&p_pthread_join);
+            resolve_sync_syms(h);
         }
     }
 
@@ -254,4 +287,55 @@ int daemon_kernel_thread_setprio(void *thread, int prio) {
     daemon_kernel_init();
     if (!p_pthread_setprio || !thread) return -1;
     return p_pthread_setprio(thread, prio);
+}
+
+int daemon_kernel_mutex_init(void **out_mtx, const char *name) {
+    daemon_kernel_init();
+    if (!p_mtx_init || !out_mtx) return -1;
+    return p_mtx_init(out_mtx, NULL, name);
+}
+
+void daemon_kernel_mutex_destroy(void **mtx) {
+    if (p_mtx_destroy && mtx && *mtx) {
+        p_mtx_destroy(mtx);
+        *mtx = NULL;
+    }
+}
+
+int daemon_kernel_mutex_lock(void **mtx) {
+    if (!p_mtx_lock || !mtx || !*mtx) return -1;
+    return p_mtx_lock(mtx);
+}
+
+int daemon_kernel_mutex_unlock(void **mtx) {
+    if (!p_mtx_unlock || !mtx || !*mtx) return -1;
+    return p_mtx_unlock(mtx);
+}
+
+int daemon_kernel_cond_init(void **out_cond, const char *name) {
+    daemon_kernel_init();
+    if (!p_cond_init || !out_cond) return -1;
+    return p_cond_init(out_cond, NULL, name);
+}
+
+void daemon_kernel_cond_destroy(void **cond) {
+    if (p_cond_destroy && cond && *cond) {
+        p_cond_destroy(cond);
+        *cond = NULL;
+    }
+}
+
+int daemon_kernel_cond_wait(void **cond, void **mtx) {
+    if (!p_cond_wait || !cond || !*cond || !mtx || !*mtx) return -1;
+    return p_cond_wait(cond, mtx);
+}
+
+int daemon_kernel_cond_timedwait(void **cond, void **mtx, uint32_t timeout_us) {
+    if (!p_cond_timedwait || !cond || !*cond || !mtx || !*mtx) return -1;
+    return p_cond_timedwait(cond, mtx, timeout_us);
+}
+
+int daemon_kernel_cond_signal(void **cond) {
+    if (!p_cond_signal || !cond || !*cond) return -1;
+    return p_cond_signal(cond);
 }

@@ -1,19 +1,16 @@
 /*
- * DualSensePS4 - Native Bluetooth 3.5mm Headphone Audio Bridge
+ * DualSensePS4 - PS4 Headphone PCM Capture & Opus CELT Encoder
  *
- * Intercepts orbis_audiod's /dev/bt ioctl 0x80206216 PCM stream ONLY for our
- * virtual DualShock 4 handle, copying raw 48 kHz stereo int16 frames (768 B
- * every 4 ms) into a kernel ring buffer while passing every other device
- * straight through to Sony's original bt_ioctl.
- *
- * A high-priority background thread drains once per packet directly into a
- * 6144-frame FIFO, resamples 512 -> 480 stereo frames, encodes 2x200-byte
- * Opus CELT CBR 160 kbps frames (with cached zero-CPU silence), and streams
- * DualSense 0x39 double-packets (547 bytes) every 21.333 ms over Bluetooth.
+ * Pure audio source used by bt_driver's unified Bluetooth TX loop:
+ * - Intercepts orbis_audiod's /dev/bt ioctl 0x80206216 PCM stream ONLY for our
+ *   active virtual DualShock 4 handle (48 kHz stereo int16, 768 B every 4 ms).
+ * - Buffers into a 6144-frame FIFO with click-free fade ramps on underrun/trim
+ *   and gentle crystal-lock pacing (+-50 us).
+ * - Resamples 512 -> 480 frames via phase-continuous 4-tap Catmull-Rom cubic
+ *   interpolation and encodes 2x200-byte Opus CELT CBR 160 kbps frames.
  */
 
 #include "bt_audio.h"
-#include "bt_driver.h"
 #include "daemon_syscalls.h"
 #include "log.h"
 #include <string.h>
@@ -39,6 +36,7 @@
 #define DS_AUDIO_MAX_FIFO    (BT_AUDIO_RING_SLOTS * BT_AUDIO_CHUNK_FRMS) // 6144 frames (128 ms)
 #define DS_AUDIO_TRIM_HIGH   3840U     // 80 ms emergency trim threshold
 #define DS_AUDIO_TRIM_TARGET 1536U     // 32 ms target after emergency trim
+#define DS_AUDIO_FADE_FRAMES 64U       // 1.33 ms ramp to avoid waveform cliffs
 
 #define RING0_FN __attribute__((target("general-regs-only")))
 
@@ -64,7 +62,7 @@ typedef struct {
 // Zero globals, zero RIP-relative loads, tail-calls orig_d_ioctl on fast path.
 // -------------------------------------------------------------
 
-RING0_FN __attribute__((noinline))
+RING0_FN __attribute__((noinline, used))
 static int bt_ioctl_wrapper_template(void *dev, uint64_t cmd, void *data, int fflag, void *td) {
     uint64_t sh_addr;
     __asm__ volatile("movabsq $0x1122334455667788, %0" : "=r"(sh_addr));
@@ -94,7 +92,7 @@ static int bt_ioctl_wrapper_template(void *dev, uint64_t cmd, void *data, int ff
     __attribute__((musttail)) return orig(dev, cmd, data, fflag, td);
 }
 
-RING0_FN __attribute__((noinline))
+RING0_FN __attribute__((noinline, used))
 static void bt_ioctl_wrapper_end(void) {
     __asm__ volatile("nop");
 }
@@ -312,12 +310,13 @@ RING0_FN static int kernel_audio_install(void *thread, struct AudioInstallArgs *
     sh->copyin_fn    = copyin_fn;
 
     int patched_magic = 0;
-    for (uint32_t i = 0; i < req->wrapper_len; ++i) sh->code[i] = req->wrapper_src[i];
+    volatile uint8_t *code_dst = sh->code;
+    for (uint32_t i = 0; i < req->wrapper_len; ++i) code_dst[i] = req->wrapper_src[i];
     for (uint32_t i = 0; i + 8 <= req->wrapper_len; ++i) {
         uint64_t v = 0;
-        for (int b = 0; b < 8; ++b) v |= ((uint64_t)sh->code[i + b]) << (b * 8);
+        for (int b = 0; b < 8; ++b) v |= ((uint64_t)code_dst[i + b]) << (b * 8);
         if (v == BT_AUDIO_MAGIC_PTR) {
-            for (int b = 0; b < 8; ++b) sh->code[i + b] = (uint8_t)((kaddr >> (b * 8)) & 0xFF);
+            for (int b = 0; b < 8; ++b) code_dst[i + b] = (uint8_t)((kaddr >> (b * 8)) & 0xFF);
             patched_magic++;
         }
     }
@@ -387,9 +386,9 @@ RING0_FN static int kernel_audio_ctl(void *thread, struct AudioCtlArgs *args) {
         }
         if (avail > 0 && req->fifo_base) {
             for (uint32_t i = 0; i < avail; ++i) {
-                const uint64_t *src = (const uint64_t *)&sh->ring[(r + i) & BT_AUDIO_RING_MASK][0];
+                const volatile uint64_t *src = (const volatile uint64_t *)&sh->ring[(r + i) & BT_AUDIO_RING_MASK][0];
                 uint32_t dslot = (req->fifo_chunk + i) & BT_AUDIO_RING_MASK;
-                uint64_t *dst = (uint64_t *)(req->fifo_base + (uint64_t)dslot * BT_AUDIO_CHUNK_BYTES);
+                volatile uint64_t *dst = (volatile uint64_t *)(req->fifo_base + (uint64_t)dslot * BT_AUDIO_CHUNK_BYTES);
                 for (uint32_t q = 0; q < BT_AUDIO_CHUNK_BYTES / 8; ++q) {
                     dst[q] = src[q];
                 }
@@ -425,7 +424,7 @@ RING0_FN static int kernel_audio_ctl(void *thread, struct AudioCtlArgs *args) {
 }
 
 // -------------------------------------------------------------
-// DualSense 0x31 Audio Setup, Opus CELT Encoder & Streaming Thread
+// PCM FIFO, 4-Tap Cubic Resampler & Opus CELT Encoder
 // -------------------------------------------------------------
 
 static uint8_t      s_celt_mem[12288] __attribute__((aligned(16)));
@@ -433,17 +432,40 @@ static CELTEncoder *s_celt_enc = NULL;
 static uint8_t      s_silent_opus[200];
 
 static int16_t      s_pcm_fifo[DS_AUDIO_MAX_FIFO * 2] __attribute__((aligned(8)));
-static uint32_t     s_fifo_head = 0; // monotonic frames pushed (always multiple of 192)
+static uint32_t     s_fifo_head = 0; // monotonic frames pushed (multiple of 192)
 static uint32_t     s_fifo_tail = 0; // monotonic frames popped
 
-static void        *s_audio_thread = NULL;
-static volatile bool     s_thread_run    = false;
-static volatile bool     s_target_active = false;
-static volatile uint64_t s_target_id     = 0;
-static volatile uint64_t s_target_mac    = 0;
-static volatile uint32_t s_target_gen    = 0;
-static volatile uint8_t  s_target_vol    = 0x7F;
-static volatile uint32_t s_vol_gen       = 0;
+static int16_t      s_resamp_hist[2 * 2]; // last 2 stereo frames for continuous cubic phase
+static uint32_t     s_frac_acc = 0;
+static uint32_t     s_silent_streak = 0;
+static bool         s_need_fade_in = false;
+static bool         s_active = false;
+static uint64_t     s_active_tid = 0;
+static BtAudioStats s_stats;
+
+// Precomputed Q14 (scale 16384) Catmull-Rom 4-tap cubic weights for rem/15 (rem = 0..14)
+static const int16_t s_cubic_q14[15][4] = {
+    {     0, 16384,     0,     0 },
+    {  -476, 16210,   684,   -34 },
+    {  -820, 15713,  1617,  -126 },
+    { -1049, 14942,  2753,  -262 },
+    { -1175, 13937,  4049,  -427 },
+    { -1214, 12744,  5461,  -607 },
+    { -1180, 11403,  6947,  -786 },
+    { -1087,  9961,  8461,  -951 },
+    {  -951,  8461,  9961, -1087 },
+    {  -786,  6947, 11403, -1180 },
+    {  -607,  5462, 12743, -1214 },
+    {  -427,  4049, 13937, -1175 },
+    {  -262,  2753, 14942, -1049 },
+    {  -126,  1616, 15714,  -820 },
+    {   -34,   685, 16209,  -476 }
+};
+
+static void stats_reset(void) {
+    memset(&s_stats, 0, sizeof(s_stats));
+    s_stats.fifo_min = 0xFFFFFFFFU;
+}
 
 static void celt_configure(void) {
     if (!s_celt_enc) return;
@@ -454,8 +476,14 @@ static void celt_configure(void) {
     celt_encoder_ctl(s_celt_enc, CELT_SET_CHANNELS(2));
     celt_encoder_ctl(s_celt_enc, OPUS_SET_VBR(0));       // Strict CBR
     celt_encoder_ctl(s_celt_enc, OPUS_SET_BITRATE(160000));
-    celt_encoder_ctl(s_celt_enc, OPUS_SET_COMPLEXITY(0));
+    celt_encoder_ctl(s_celt_enc, OPUS_SET_COMPLEXITY(5));
     celt_encoder_ctl(s_celt_enc, OPUS_SET_LSB_DEPTH(16));
+}
+
+static inline int16_t clamp_i16(int32_t v) {
+    if (v > 32767) return 32767;
+    if (v < -32768) return -32768;
+    return (int16_t)v;
 }
 
 static bool is_pcm_silent_512(const int16_t *pcm) {
@@ -466,34 +494,55 @@ static bool is_pcm_silent_512(const int16_t *pcm) {
     return true;
 }
 
-// Exact rational 512 -> 480 stereo int16 linear resampler (ratio 16/15)
-static void resample_512_to_480(const int16_t *in_512, int16_t *out_480) {
+// Phase-continuous 512 -> 480 stereo 4-tap Catmull-Rom cubic resampler (1-sample latency)
+static void resample_512_to_480_cubic(const int16_t *in_512, int16_t *out_480) {
+    static int16_t s_pad[(512 + 2) * 2];
+    memcpy(s_pad, s_resamp_hist, sizeof(s_resamp_hist));
+    memcpy(s_pad + 4, in_512, 512 * 2 * sizeof(int16_t));
+    memcpy(s_resamp_hist, in_512 + 510 * 2, sizeof(s_resamp_hist));
+
+    int idx = 1;
+    int rem = 0;
     for (int i = 0; i < 480; ++i) {
-        int num = i * 16;
-        int idx = num / 15;
-        int rem = num - idx * 15;
-        int inv = 15 - rem;
-        const int16_t *a = in_512 + idx * 2;
-        const int16_t *b = a + 2;
-        out_480[i * 2 + 0] = (int16_t)((a[0] * inv + b[0] * rem) / 15);
-        out_480[i * 2 + 1] = (int16_t)((a[1] * inv + b[1] * rem) / 15);
+        const int16_t *w = s_cubic_q14[rem];
+        const int16_t *p0 = s_pad + (idx - 1) * 2;
+        const int16_t *p1 = s_pad + (idx + 0) * 2;
+        const int16_t *p2 = s_pad + (idx + 1) * 2;
+        const int16_t *p3 = s_pad + (idx + 2) * 2;
+
+        int32_t l = (int32_t)p0[0] * w[0] + (int32_t)p1[0] * w[1] +
+                    (int32_t)p2[0] * w[2] + (int32_t)p3[0] * w[3];
+        int32_t r = (int32_t)p0[1] * w[0] + (int32_t)p1[1] * w[1] +
+                    (int32_t)p2[1] * w[2] + (int32_t)p3[1] * w[3];
+
+        out_480[i * 2 + 0] = clamp_i16((l + 8192) >> 14);
+        out_480[i * 2 + 1] = clamp_i16((r + 8192) >> 14);
+
+        idx += 1;
+        rem += 1;
+        if (rem >= 15) {
+            rem -= 15;
+            idx += 1;
+        }
     }
 }
 
-static void encode_opus_frame_200(const int16_t *pcm_512, uint8_t *out_200, bool *was_silent) {
+static void encode_opus_frame_200(const int16_t *pcm_512, uint8_t *out_200) {
     if (is_pcm_silent_512(pcm_512)) {
-        if (!*was_silent) {
-            // Reset CELT overlap cleanly once on transition to silence, then use cached frame
-            celt_encoder_ctl(s_celt_enc, OPUS_RESET_STATE);
-            *was_silent = true;
+        // Encode 2 trailing silent frames normally so CELT's MDCT overlap fades cleanly to zero,
+        // then reuse the pre-encoded silence frame without resetting encoder state mid-stream.
+        if (s_silent_streak >= 2) {
+            memset(s_resamp_hist, 0, sizeof(s_resamp_hist));
+            memcpy(out_200, s_silent_opus, 200);
+            return;
         }
-        memcpy(out_200, s_silent_opus, 200);
-        return;
+        s_silent_streak++;
+    } else {
+        s_silent_streak = 0;
     }
-    *was_silent = false;
 
     static int16_t s_pcm_480[480 * 2];
-    resample_512_to_480(pcm_512, s_pcm_480);
+    resample_512_to_480_cubic(pcm_512, s_pcm_480);
 
     out_200[0] = 0xF4; // Fullband CELT-only (config 30), 10 ms, stereo, 1 frame
     int ret = celt_encode_with_ec(s_celt_enc, s_pcm_480, 480, out_200 + 1, 199, NULL);
@@ -501,33 +550,6 @@ static void encode_opus_frame_200(const int16_t *pcm_512, uint8_t *out_200, bool
         memcpy(out_200, s_silent_opus, 200);
     } else if (ret < 199) {
         memset(out_200 + 1 + ret, 0, (size_t)(199 - ret));
-    }
-}
-
-static void send_dualsense_audio_setup(uint64_t mac, bool enable, uint8_t hp_vol) {
-    uint8_t r[78];
-    memset(r, 0, sizeof(r));
-    r[0]  = 0x31;
-    r[2]  = 0x10;
-    r[3]  = 0xF0; // mic vol + hp vol + spk vol + audio path flags
-    r[4]  = 0x82; // audio control 2 + power save control flags
-    r[12] = 0x10; // keep onboard mic muted
-    if (enable) {
-        r[7]  = (hp_vol <= 0x7F) ? hp_vol : 0x7F;
-        r[8]  = 0x64;
-        r[9]  = 0x00;
-        r[10] = 0x09; // route stereo audio to 3.5mm headphone jack
-        r[40] = 0x02; // headphone preamp
-    } else {
-        r[7]  = 0x00;
-        r[10] = 0x00;
-    }
-
-    for (int tries = 0; tries < 25; ++tries) {
-        long rc = bt_driver_send_audio_report(mac, 0x31, r, sizeof(r));
-        if (rc == 0) return;
-        if ((uint32_t)rc != 0x802F3707U) return;
-        daemon_sys_usleep(2000);
     }
 }
 
@@ -546,7 +568,23 @@ static void fifo_pop_frames(int16_t *out, uint32_t n) {
     s_fifo_tail += n;
 }
 
+static void apply_fade_in(int16_t *pcm, uint32_t frames) {
+    for (uint32_t i = 0; i < frames; ++i) {
+        pcm[i * 2 + 0] = (int16_t)(((int32_t)pcm[i * 2 + 0] * (int32_t)i) / (int32_t)frames);
+        pcm[i * 2 + 1] = (int16_t)(((int32_t)pcm[i * 2 + 1] * (int32_t)i) / (int32_t)frames);
+    }
+}
+
+static void apply_fade_out(int16_t *pcm, uint32_t frames) {
+    for (uint32_t i = 0; i < frames; ++i) {
+        int32_t gain = (int32_t)(frames - 1 - i);
+        pcm[i * 2 + 0] = (int16_t)(((int32_t)pcm[i * 2 + 0] * gain) / (int32_t)frames);
+        pcm[i * 2 + 1] = (int16_t)(((int32_t)pcm[i * 2 + 1] * gain) / (int32_t)frames);
+    }
+}
+
 static uint32_t drain_kernel_pcm_direct(void) {
+    if (!s_kern.installed) return 0;
     struct AudioCtlReq req;
     memset(&req, 0, sizeof(req));
     req.st         = s_kern;
@@ -561,165 +599,12 @@ static uint32_t drain_kernel_pcm_direct(void) {
         uint32_t free_sp = DS_AUDIO_MAX_FIFO - fifo_count();
         if (pushed > free_sp) {
             s_fifo_tail += (pushed - free_sp);
+            s_stats.trims++;
+            s_need_fade_in = true;
         }
         s_fifo_head += pushed;
     }
     return req.out_chunks;
-}
-
-static void *bt_audio_thread_main(void *arg) {
-    (void)arg;
-    daemon_log(LOG_LEVEL_INFO, "bt_audio: streaming thread started");
-
-    static int16_t s_pair_pcm[DS_AUDIO_PAIR_FRAMES * 2] __attribute__((aligned(8)));
-    static uint8_t s_pkt[547];
-
-    bool     streaming     = false;
-    uint64_t active_mac    = 0;
-    uint32_t seen_gen      = 0;
-    uint32_t seen_vol_gen  = s_vol_gen;
-    uint8_t  audio_pkt_ctr = 0;
-    uint64_t next_ns       = 0;
-    uint32_t frac_acc      = 0;
-    bool     prefilled     = false;
-    bool     was_silent    = true;
-
-    while (s_thread_run) {
-        bool     want_active = s_target_active;
-        uint64_t want_mac    = s_target_mac;
-        uint32_t want_gen    = s_target_gen;
-
-        if (!want_active || !want_mac) {
-            if (streaming) {
-                if (active_mac) {
-                    send_dualsense_audio_setup(active_mac, false, 0);
-                    bt_driver_set_audio_link_mode(active_mac, false);
-                }
-                streaming   = false;
-                active_mac  = 0;
-                prefilled   = false;
-                s_fifo_head = s_fifo_tail = 0;
-            }
-            daemon_sys_usleep(10000);
-            continue;
-        }
-
-        if (!streaming || want_gen != seen_gen || want_mac != active_mac) {
-            if (streaming && active_mac && active_mac != want_mac) {
-                send_dualsense_audio_setup(active_mac, false, 0);
-                bt_driver_set_audio_link_mode(active_mac, false);
-            }
-            seen_gen      = want_gen;
-            seen_vol_gen  = s_vol_gen;
-            active_mac    = want_mac;
-            streaming     = true;
-            prefilled     = false;
-            was_silent    = true;
-            s_fifo_head   = s_fifo_tail = 0;
-            audio_pkt_ctr = 0;
-            celt_configure();
-            bt_driver_set_audio_link_mode(active_mac, true);
-            send_dualsense_audio_setup(active_mac, true, s_target_vol);
-            daemon_log(LOG_LEVEL_INFO, "bt_audio: streaming active on DualSense 0x%llX (vol=%u)",
-                       (unsigned long long)active_mac, (unsigned)s_target_vol);
-        }
-
-        // Apply live PS4 Quick Menu headphone volume changes straight to DualSense hardware DAC
-        if (s_vol_gen != seen_vol_gen) {
-            seen_vol_gen = s_vol_gen;
-            send_dualsense_audio_setup(active_mac, true, s_target_vol);
-        }
-
-        if (!prefilled) {
-            drain_kernel_pcm_direct();
-            if (fifo_count() < DS_AUDIO_PREFILL_FRM) {
-                daemon_sys_usleep(4000);
-                continue;
-            }
-            prefilled = true;
-            next_ns   = daemon_sys_time_ns();
-            frac_acc  = 0;
-        }
-
-        // Single sleep straight to next 21.333 ms packet boundary (10x fewer wakeups & kernel calls)
-        uint64_t now_ns = daemon_sys_time_ns();
-        if (now_ns < next_ns) {
-            daemon_sys_nanosleep(next_ns - now_ns);
-        }
-        if (!s_thread_run || !s_target_active || s_target_gen != seen_gen) continue;
-
-        drain_kernel_pcm_direct();
-
-        uint32_t avail = fifo_count();
-        if (avail > DS_AUDIO_TRIM_HIGH) {
-            s_fifo_tail += (avail - DS_AUDIO_TRIM_TARGET);
-            avail = fifo_count();
-        }
-
-        if (avail >= DS_AUDIO_PAIR_FRAMES) {
-            fifo_pop_frames(s_pair_pcm, DS_AUDIO_PAIR_FRAMES);
-        } else {
-            if (avail > 0) fifo_pop_frames(s_pair_pcm, avail);
-            memset(s_pair_pcm + avail * 2, 0, (size_t)(DS_AUDIO_PAIR_FRAMES - avail) * 2 * sizeof(int16_t));
-        }
-
-        // Closed-loop PLL: lock gently to orbis_audiod's 48 kHz crystal (~21..37 ms cushion)
-        uint32_t post_fifo = fifo_count();
-        uint64_t step_ns = 21333333ULL;
-        if (++frac_acc >= 3) {
-            frac_acc = 0;
-            step_ns += 1ULL;
-        }
-        if (post_fifo > 1920U) {
-            step_ns -= 400000ULL;
-        } else if (post_fifo < 960U) {
-            step_ns += 400000ULL;
-        }
-
-        memset(s_pkt, 0, sizeof(s_pkt));
-        s_pkt[0]   = 0x39;
-        s_pkt[2]   = 0x91; // audio control header sub-packet
-        s_pkt[3]   = 6;
-        s_pkt[4]   = 0x7E; // bit 0 MUST be 0 (mic duplex off -> keeps 78B 0x31 inputs)
-        s_pkt[5]   = 64;
-        s_pkt[6]   = 64;
-        s_pkt[7]   = 64;
-        s_pkt[8]   = 64;
-        s_pkt[9]   = audio_pkt_ctr;
-        s_pkt[10]  = 0xD2; // haptic sub-packet (2 x 64B zero frames)
-        s_pkt[11]  = 64;
-        s_pkt[140] = 0xD6; // 3.5mm headphone jack sub-packet (2 x 200B Opus frames)
-        s_pkt[141] = 200;
-
-        encode_opus_frame_200(&s_pair_pcm[0],       &s_pkt[142], &was_silent);
-        encode_opus_frame_200(&s_pair_pcm[512 * 2], &s_pkt[342], &was_silent);
-
-        for (int tries = 0; tries < 30; ++tries) {
-            long rc = bt_driver_send_audio_report(active_mac, 0x39, s_pkt, sizeof(s_pkt));
-            if (rc == 0) {
-                audio_pkt_ctr = (uint8_t)(audio_pkt_ctr + 2);
-                break;
-            }
-            if ((uint32_t)rc == 0x802F3707U) {
-                daemon_sys_usleep(500);
-            } else {
-                break;
-            }
-        }
-
-        next_ns += step_ns;
-        uint64_t after_ns = daemon_sys_time_ns();
-        if (after_ns > next_ns + 60000000ULL) {
-            next_ns = after_ns + step_ns;
-        }
-    }
-
-    if (streaming && active_mac) {
-        send_dualsense_audio_setup(active_mac, false, 0);
-        bt_driver_set_audio_link_mode(active_mac, false);
-    }
-    daemon_log(LOG_LEVEL_INFO, "bt_audio: streaming thread stopped");
-    return NULL;
 }
 
 // -------------------------------------------------------------
@@ -731,6 +616,7 @@ int bt_audio_init(void) {
 
     // Fault all pages of the userspace PCM FIFO into RAM once up front
     memset(s_pcm_fifo, 0, sizeof(s_pcm_fifo));
+    stats_reset();
 
     int celt_sz = celt_encoder_get_size(2);
     if (celt_sz <= 0 || celt_sz > (int)sizeof(s_celt_mem)) {
@@ -748,7 +634,7 @@ int bt_audio_init(void) {
     }
     celt_configure();
 
-    // Pre-encode one silent 200-byte Opus frame so silence takes zero CPU
+    // Pre-encode one silent 200-byte Opus frame so sustained silence takes zero CPU
     static int16_t s_zero_480[480 * 2];
     memset(s_zero_480, 0, sizeof(s_zero_480));
     s_silent_opus[0] = 0xF4;
@@ -786,31 +672,11 @@ int bt_audio_init(void) {
                (unsigned long long)(s_kern.copyin_fn - s_kern.kbase),
                (unsigned long long)s_kern.shared_kaddr,
                s_kern.wrapper_size);
-
-    s_thread_run = true;
-    int trc = daemon_kernel_thread_create(&s_audio_thread, bt_audio_thread_main, NULL, "ds_bt_audio");
-    if (trc != 0) {
-        daemon_log(LOG_LEVEL_ERROR, "bt_audio: scePthreadCreate failed (0x%X)", trc);
-        s_thread_run = false;
-        s_audio_thread = NULL;
-    } else {
-        daemon_kernel_thread_setprio(s_audio_thread, 450);
-    }
     return 0;
 }
 
 void bt_audio_shutdown(void) {
-    if (s_thread_run) {
-        s_target_active = false;
-        s_target_id     = 0;
-        s_target_mac    = 0;
-        s_thread_run    = false;
-        if (s_audio_thread) {
-            daemon_kernel_thread_join(s_audio_thread);
-            s_audio_thread = NULL;
-        }
-    }
-
+    bt_audio_stop();
     if (!s_kern.installed) return;
 
     struct AudioCtlReq req;
@@ -839,9 +705,17 @@ void bt_audio_shutdown(void) {
     memset(&s_kern, 0, sizeof(s_kern));
 }
 
-void bt_audio_set_target(uint64_t vpad_bt_id, uint64_t ds_mac, bool active) {
-    bool en = active && (vpad_bt_id != 0) && (ds_mac != 0);
-    uint64_t tid = en ? (vpad_bt_id & 0xFFFFFFFFFFFFULL) : 0;
+void bt_audio_start(uint64_t vpad_bt_id) {
+    uint64_t tid = vpad_bt_id & 0xFFFFFFFFFFFFULL;
+    s_active_tid    = tid;
+    s_fifo_head     = 0;
+    s_fifo_tail     = 0;
+    s_frac_acc      = 0;
+    s_silent_streak = 2;
+    s_need_fade_in  = true;
+    memset(s_resamp_hist, 0, sizeof(s_resamp_hist));
+    stats_reset();
+    celt_configure();
 
     if (s_kern.installed) {
         struct AudioCtlReq req;
@@ -851,19 +725,138 @@ void bt_audio_set_target(uint64_t vpad_bt_id, uint64_t ds_mac, bool active) {
         req.target_id = tid;
         daemon_syscall(SYS_KEXEC, (long)kernel_audio_ctl, (long)&req, 0);
     }
-
-    s_target_id     = tid;
-    s_target_mac    = en ? ds_mac : 0;
-    s_target_gen++;
-    s_target_active = en;
-
-    daemon_log(LOG_LEVEL_INFO, "bt_audio: target -> bt_id=0x%llX mac=0x%llX (%s)",
-               (unsigned long long)tid, (unsigned long long)(en ? ds_mac : 0ULL),
-               en ? "ACTIVE" : "OFF");
+    s_active = (tid != 0 && s_kern.installed);
+    daemon_log(LOG_LEVEL_INFO, "bt_audio: capture -> bt_id=0x%llX (%s)",
+               (unsigned long long)tid, s_active ? "ACTIVE" : "OFF");
 }
 
-void bt_audio_set_volume(uint8_t raw_ps4_vol) {
-    uint8_t clamped = (raw_ps4_vol <= 0x7F) ? raw_ps4_vol : 0x7F;
-    s_target_vol = clamped;
-    s_vol_gen++;
+void bt_audio_flush(void) {
+    if (!s_active || !s_kern.installed || !s_active_tid) return;
+    struct AudioCtlReq req;
+    memset(&req, 0, sizeof(req));
+    req.st        = s_kern;
+    req.op        = 0;
+    req.target_id = s_active_tid; // resets kernel read_idx = write_idx
+    daemon_syscall(SYS_KEXEC, (long)kernel_audio_ctl, (long)&req, 0);
+
+    s_fifo_head     = 0;
+    s_fifo_tail     = 0;
+    s_frac_acc      = 0;
+    s_silent_streak = 2;
+    s_need_fade_in  = true;
+    memset(s_resamp_hist, 0, sizeof(s_resamp_hist));
+    stats_reset();
+    celt_configure();
+}
+
+void bt_audio_stop(void) {
+    if (!s_active && !s_kern.installed) return;
+    if (s_kern.installed) {
+        struct AudioCtlReq req;
+        memset(&req, 0, sizeof(req));
+        req.st        = s_kern;
+        req.op        = 0;
+        req.target_id = 0;
+        daemon_syscall(SYS_KEXEC, (long)kernel_audio_ctl, (long)&req, 0);
+    }
+    if (s_active) {
+        daemon_log(LOG_LEVEL_INFO, "bt_audio: capture -> OFF");
+    }
+    s_active = false;
+    s_active_tid = 0;
+    s_fifo_head = s_fifo_tail = 0;
+}
+
+bool bt_audio_is_active(void) {
+    return s_active;
+}
+
+bool bt_audio_prefill_ready(void) {
+    if (!s_active) return false;
+    drain_kernel_pcm_direct();
+    return fifo_count() >= DS_AUDIO_PREFILL_FRM;
+}
+
+uint64_t bt_audio_produce_pair(uint8_t out_frame0[200], uint8_t out_frame1[200]) {
+    static int16_t s_pair_pcm[DS_AUDIO_PAIR_FRAMES * 2] __attribute__((aligned(8)));
+    static int16_t s_xfade_old[DS_AUDIO_FADE_FRAMES * 2];
+
+    drain_kernel_pcm_direct();
+
+    uint32_t avail = fifo_count();
+    bool trimmed = false;
+    if (avail > DS_AUDIO_TRIM_HIGH) {
+        // Save a short slice from the old read head so we crossfade instead of snapping
+        fifo_pop_frames(s_xfade_old, DS_AUDIO_FADE_FRAMES);
+        avail = fifo_count();
+        if (avail > DS_AUDIO_TRIM_TARGET) {
+            s_fifo_tail += (avail - DS_AUDIO_TRIM_TARGET);
+        }
+        avail = fifo_count();
+        s_stats.trims++;
+        trimmed = true;
+    }
+
+    if (avail >= DS_AUDIO_PAIR_FRAMES) {
+        fifo_pop_frames(s_pair_pcm, DS_AUDIO_PAIR_FRAMES);
+        if (trimmed) {
+            for (uint32_t i = 0; i < DS_AUDIO_FADE_FRAMES; ++i) {
+                int32_t w_new = (int32_t)i;
+                int32_t w_old = (int32_t)(DS_AUDIO_FADE_FRAMES - i);
+                s_pair_pcm[i * 2 + 0] = (int16_t)(((int32_t)s_xfade_old[i * 2 + 0] * w_old +
+                                                   (int32_t)s_pair_pcm[i * 2 + 0]  * w_new) / (int32_t)DS_AUDIO_FADE_FRAMES);
+                s_pair_pcm[i * 2 + 1] = (int16_t)(((int32_t)s_xfade_old[i * 2 + 1] * w_old +
+                                                   (int32_t)s_pair_pcm[i * 2 + 1]  * w_new) / (int32_t)DS_AUDIO_FADE_FRAMES);
+            }
+            s_need_fade_in = false;
+        } else if (s_need_fade_in) {
+            apply_fade_in(s_pair_pcm, DS_AUDIO_FADE_FRAMES);
+            s_need_fade_in = false;
+        }
+    } else {
+        s_stats.underruns++;
+        if (avail > 0) {
+            fifo_pop_frames(s_pair_pcm, avail);
+            if (s_need_fade_in) {
+                uint32_t fin = (avail < DS_AUDIO_FADE_FRAMES) ? avail : DS_AUDIO_FADE_FRAMES;
+                apply_fade_in(s_pair_pcm, fin);
+            }
+            uint32_t fout = (avail < DS_AUDIO_FADE_FRAMES) ? avail : DS_AUDIO_FADE_FRAMES;
+            apply_fade_out(s_pair_pcm + (avail - fout) * 2, fout);
+        }
+        memset(s_pair_pcm + avail * 2, 0, (size_t)(DS_AUDIO_PAIR_FRAMES - avail) * 2 * sizeof(int16_t));
+        s_need_fade_in = true;
+    }
+
+    uint32_t post_fifo = fifo_count();
+    s_stats.pkts++;
+    if (post_fifo < s_stats.fifo_min) s_stats.fifo_min = post_fifo;
+    if (post_fifo > s_stats.fifo_max) s_stats.fifo_max = post_fifo;
+
+    encode_opus_frame_200(&s_pair_pcm[0],       out_frame0);
+    encode_opus_frame_200(&s_pair_pcm[512 * 2], out_frame1);
+
+    // Gentle closed-loop pacing: target ~30 ms cushion (1440 frames) with +-50 us cap
+    uint64_t step_ns = 21333333ULL;
+    if (++s_frac_acc >= 3) {
+        s_frac_acc = 0;
+        step_ns += 1ULL;
+    }
+    if (post_fifo > 1728U) {
+        int32_t excess = (int32_t)(post_fifo - 1728U);
+        int32_t nudge  = (excess * 50000) / 768;
+        if (nudge > 50000) nudge = 50000;
+        step_ns -= (uint64_t)nudge;
+    } else if (post_fifo < 1152U) {
+        int32_t deficit = (int32_t)(1152U - post_fifo);
+        int32_t nudge   = (deficit * 50000) / 768;
+        if (nudge > 50000) nudge = 50000;
+        step_ns += (uint64_t)nudge;
+    }
+    return step_ns;
+}
+
+void bt_audio_take_stats(BtAudioStats *out) {
+    if (out) *out = s_stats;
+    stats_reset();
 }

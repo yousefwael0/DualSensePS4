@@ -3,11 +3,14 @@
  */
 
 #include "bt_driver.h"
+#include "bt_audio.h"
 #include "daemon_syscalls.h"
 #include "vpad.h"
 #include "log.h"
 #include <string.h>
 #include <stdio.h>
+
+#define RING0_FN __attribute__((target("general-regs-only")))
 
 // PS4 Registry key for Settings > Power Save Settings > Set Time Until Controllers Turn Off
 #define SCE_REGMGR_KEY_CONTROLLER_OFF 0x02820400
@@ -37,9 +40,34 @@ static int s_ps4_idle_seconds = 600; // fallback 10 min (PS4 stores seconds: 0, 
 #define SYS_KQUEUE    362
 #define SYS_KEVENT    363
 
+// FreeBSD / Orbis kqueue filter & vnode note constants
+#define KQ_EVFILT_READ  (-1)
+#define KQ_EVFILT_VNODE (-4)
+#define KQ_EV_ADD       0x0001U
+#define KQ_EV_CLEAR     0x0020U
+#define KQ_NOTE_WRITE   0x0002U
+#define KQ_NOTE_EXTEND  0x0004U
+#define KQ_NOTE_RENAME  0x0020U
+
+// Per-field output dirty flags (matches Sony hid-playstation.c dualsense_output_worker)
+#define DS_DIRTY_RUMBLE   (1U << 0)
+#define DS_DIRTY_LIGHTBAR (1U << 1)
+#define DS_DIRTY_LEDS     (1U << 2)
+#define DS_DIRTY_AUDIO    (1U << 3)
+#define DS_DIRTY_INIT_CFG (1U << 4)
+#define DS_DIRTY_ALL_BASE (DS_DIRTY_RUMBLE | DS_DIRTY_LIGHTBAR | DS_DIRTY_LEDS | DS_DIRTY_INIT_CFG)
+
 static volatile bool s_bt_running = false;
+static volatile bool s_tx_running = false;
+static void *s_tx_thread = NULL;
+static void *s_tx_mtx = NULL;
+static void *s_tx_cond = NULL;
+static bool  s_tx_sync_ok = false;
+static volatile bool s_tx_signaled = false;
 static int s_bt_fd = -1;
 static int s_bt_queue = -1;
+static int s_stop_dir_fd = -1;
+static bool s_stop_watch_ok = false;
 static bool s_bt_registered = false;
 static int s_bt_reg_count = 0;
 static int s_bt_edge_reg_count = 0;
@@ -55,6 +83,15 @@ typedef struct {
     float accel_bias[3];
 } DualSenseCalibration;
 
+typedef struct {
+    uint8_t  large;
+    uint8_t  small;
+    uint8_t  color[3];
+    uint8_t  led_brightness;   // 0=Bright, 1=Medium, 2=Dim
+    uint8_t  hp_vol;           // 0..127 PS4 native headphone volume gain
+    bool     hp_audio_en;      // true while 3.5mm headphone audio is active
+} BtOutState;
+
 #define BT_EXTENDED_TIMEOUT_US   3000000ULL   // 3s silence in 250 Hz mode = disconnected
 #define BT_BASIC_TIMEOUT_US      30000000ULL  // 30s fallback if stuck in 10-byte basic mode
 #define BT_RECONNECT_COOLDOWN_US 3000000ULL   // Ignore trailing packets for 3s after idle power-off
@@ -62,19 +99,16 @@ typedef struct {
 typedef struct {
     uint64_t address;               // Bluetooth MAC address (0 = free entry)
     int      vpad_slot;             // virtual pad slot index (0..3, or -1)
-    bool     connected;             // reports currently arriving
+    volatile bool connected;        // reports currently arriving
     bool     extended_mode;         // true once 78-byte 0x31 reports are active
     uint64_t last_input_time;       // timestamp of last packet received
     uint64_t last_active_time;      // timestamp of last real user input (for idle auto-off)
     uint64_t disconnect_until;      // suppress reconnect briefly after idle power-off
-    uint64_t last_output_time;      // timestamp of last sent output report
-    uint8_t  last_color[3];         // cached current lightbar color
-    uint8_t  last_led_brightness;   // PS4 LightBarBaseBrightness (0=Bright, 1=Medium, 2=Dim)
     uint32_t reports_seen;
     uint32_t decode_drops;
     uint8_t  last_drop_len;
     uint8_t  last_drop_id;
-    uint8_t  rumble_seq;
+    uint8_t  rumble_seq;            // owned strictly by unified TX thread
     uint8_t  battery_pct;
     uint8_t  battery_status;
     float    orientation[4];        // x, y, z, w
@@ -86,22 +120,137 @@ typedef struct {
     OrbisPadData last_pad_data;
     uint8_t  last_raw_report[80];
     long     last_raw_len;
-    bool     initialized_output;
-    bool     applied_initial_leds;
-    bool     capacity_patched;
+    volatile bool initialized_output;
+    volatile bool applied_initial_leds;
+    volatile bool capacity_patched;
     uint32_t original_capacity;
     uint32_t output_errors;
-    bool     output_unsupported;
+    volatile bool output_unsupported;
     uint64_t connected_time_us;
     uint8_t  jack_state;
     bool     jack_seen_init;
-    volatile int out_lock;
+    bool     jack_reported;
+
+    // Unified outgoing state (written by main loop under state_seq seqlock, sent by TX thread)
+    volatile uint32_t state_seq;
+    BtOutState        out;
+    bool              out_has_base;
+    volatile uint32_t pending_dirty;
+    uint64_t          tx_last_init_us;
+
+    // Audio & disconnect lifecycle flags shared with TX thread
+    volatile bool     want_audio;
+    volatile uint32_t audio_gen;
+    volatile bool     tx_flush_off;
+    volatile bool     tx_in_use;
+
+    // Rumble tracking & sub-21ms tap pulse hold while audio is streaming
+    volatile bool     out_unsent_nz_rumble;
+    volatile uint8_t  pulse_lg;
+    volatile uint8_t  pulse_sm;
+    volatile uint32_t rmb_in;
+    volatile uint32_t rmb_ovw;
+    uint32_t          tx_last_rmb_in;
+    uint32_t          tx_last_rmb_ovw;
+    uint8_t           tx_last_sent_lg;
+    uint8_t           tx_last_sent_sm;
 } BtDevice;
 
 static BtDevice s_devices[BT_MAX_DEVICES];
 
-static void bt_send_rumble_dev(BtDevice* dev, uint8_t large, uint8_t small, const uint8_t color[3], uint8_t led_brightness);
-static int apply_controller_capacity(BtDevice* dev, int restore);
+static int  apply_controller_capacity(BtDevice* dev, int restore);
+static void bt_set_audio_link_mode_internal(BtDevice *dev, bool audio_active);
+static void *bt_tx_thread_main(void *arg);
+
+static void bt_tx_wake(void) {
+    if (s_tx_sync_ok) {
+        daemon_kernel_mutex_lock(&s_tx_mtx);
+        s_tx_signaled = true;
+        daemon_kernel_cond_signal(&s_tx_cond);
+        daemon_kernel_mutex_unlock(&s_tx_mtx);
+    }
+}
+
+static void bt_out_snapshot(const BtDevice *dev, BtOutState *dst) {
+    uint32_t s1, s2;
+    do {
+        s1 = dev->state_seq;
+        while (s1 & 1U) {
+            __asm__ volatile("pause");
+            s1 = dev->state_seq;
+        }
+        __asm__ volatile("" ::: "memory");
+        *dst = dev->out;
+        __asm__ volatile("" ::: "memory");
+        s2 = dev->state_seq;
+    } while (s1 != s2);
+}
+
+static void bt_out_update_rumble_led(BtDevice *dev, uint8_t large, uint8_t small,
+                                     const uint8_t color[3], uint8_t led_brightness) {
+    uint8_t br = (led_brightness <= 2) ? led_brightness : 0;
+    bool rmb_changed = (large != dev->out.large || small != dev->out.small);
+    bool col_changed = color && (color[0] != dev->out.color[0] ||
+                                 color[1] != dev->out.color[1] ||
+                                 color[2] != dev->out.color[2]);
+    bool br_changed  = (br != dev->out.led_brightness);
+
+    uint32_t dirty = 0;
+    if (!dev->out_has_base) {
+        dirty |= DS_DIRTY_ALL_BASE;
+        dev->out_has_base = true;
+    } else {
+        if (rmb_changed || large > 0 || small > 0) dirty |= DS_DIRTY_RUMBLE;
+        if (col_changed || br_changed)             dirty |= DS_DIRTY_LIGHTBAR;
+        if (br_changed)                            dirty |= DS_DIRTY_LEDS;
+    }
+
+    if (dev->want_audio && rmb_changed) {
+        dev->rmb_in++;
+        if (large == 0 && small == 0 && dev->out_unsent_nz_rumble &&
+            (dev->pending_dirty & DS_DIRTY_RUMBLE)) {
+            // Preserve short (<21 ms) non-zero tap for one 0x39 frame before sending 0,0
+            dev->pulse_lg = dev->out.large;
+            dev->pulse_sm = dev->out.small;
+            dev->out_unsent_nz_rumble = false;
+        } else if (large > 0 || small > 0) {
+            dev->pulse_lg = 0;
+            dev->pulse_sm = 0;
+            dev->out_unsent_nz_rumble = true;
+        }
+    }
+
+    dev->state_seq++;
+    __asm__ volatile("" ::: "memory");
+    dev->out.large = large;
+    dev->out.small = small;
+    if (color) {
+        dev->out.color[0] = color[0];
+        dev->out.color[1] = color[1];
+        dev->out.color[2] = color[2];
+    }
+    dev->out.led_brightness = br;
+    __asm__ volatile("" ::: "memory");
+    dev->state_seq++;
+
+    if (dirty) {
+        __sync_fetch_and_or(&dev->pending_dirty, dirty);
+        bt_tx_wake();
+    }
+}
+
+static void bt_out_update_audio_cfg(BtDevice *dev, bool set_en, bool hp_audio_en,
+                                    bool set_vol, uint8_t hp_vol) {
+    dev->state_seq++;
+    __asm__ volatile("" ::: "memory");
+    if (set_en)  dev->out.hp_audio_en = hp_audio_en;
+    if (set_vol) dev->out.hp_vol = (hp_vol <= 0x7F) ? hp_vol : 0x7F;
+    __asm__ volatile("" ::: "memory");
+    dev->state_seq++;
+
+    __sync_fetch_and_or(&dev->pending_dirty, DS_DIRTY_AUDIO | DS_DIRTY_INIT_CFG);
+    bt_tx_wake();
+}
 
 void bt_driver_refresh_ps4_idle_setting(void) {
     if (s_hRegMgr == 0) {
@@ -135,6 +284,7 @@ static void bt_device_init_entry(BtDevice *dev) {
     memset(dev, 0, sizeof(*dev));
     dev->vpad_slot = -1;
     dev->battery_pct = 100;
+    dev->out.hp_vol = 0x7F;
     dev->orientation[3] = 1.0f;
     dev->last_pad_data.leftStick.x = 128;
     dev->last_pad_data.leftStick.y = 128;
@@ -157,8 +307,21 @@ static void bt_devices_reset(void) {
     }
 }
 
+static void bt_wait_tx_idle(BtDevice *dev, bool wait_flush) {
+    if (!dev || !s_tx_running) return;
+    for (int i = 0; i < 40; ++i) {
+        if (!dev->tx_in_use && (!wait_flush || !dev->tx_flush_off)) return;
+        daemon_sys_usleep(2000);
+    }
+}
+
 static void bt_dev_release(BtDevice *dev) {
     if (!dev) return;
+    dev->want_audio = false;
+    dev->connected = false;
+    __sync_synchronize();
+    bt_wait_tx_idle(dev, false);
+
     if (dev->capacity_patched && dev->original_capacity != 0) {
         apply_controller_capacity(dev, 1);
     }
@@ -176,9 +339,12 @@ static void bt_disconnect_device(BtDevice *dev, const char *reason) {
     daemon_log(LOG_LEVEL_INFO, "DualSense BT (0x%llX): disconnecting (%s)",
                (unsigned long long)addr, reason);
 
-    // Stop rumble and clear lightbar before dropping Bluetooth link
-    uint8_t off_color[3] = { 0, 0, 0 };
-    bt_send_rumble_dev(dev, 0, 0, off_color, dev->last_led_brightness);
+    // Ask unified TX thread to stop audio and flush zero rumble / LEDs off before dropping BT link
+    dev->want_audio = false;
+    dev->tx_flush_off = true;
+    __sync_synchronize();
+    bt_tx_wake();
+    bt_wait_tx_idle(dev, true);
 
     // Native /dev/bt sceBtStartDisconnect(uint64_t mac) ioctl 0x8008620B (verified in 13.52 SceShellUI)
     if (s_bt_fd >= 0) {
@@ -258,21 +424,29 @@ static long bt_unregister_pair(uint16_t vid, uint16_t pid) {
 }
 
 // -------------------------------------------------------------
-// CRC32 Calculation for DualSense Bluetooth Reports
+// CRC32 Calculation for DualSense Bluetooth Reports (256-entry LUT)
 // -------------------------------------------------------------
 
-static inline uint32_t bt_crc_byte(uint32_t crc, uint8_t value) {
-    crc ^= value;
-    for (unsigned i = 0; i < 8; ++i) {
-        crc = (crc >> 1) ^ (0xEDB88320U & (0U - (crc & 1U)));
+static uint32_t s_crc32_table[256];
+static bool     s_crc32_ready = false;
+
+static void bt_crc32_init(void) {
+    if (s_crc32_ready) return;
+    for (uint32_t i = 0; i < 256; ++i) {
+        uint32_t c = i;
+        for (unsigned b = 0; b < 8; ++b) {
+            c = (c >> 1) ^ (0xEDB88320U & (0U - (c & 1U)));
+        }
+        s_crc32_table[i] = c;
     }
-    return crc;
+    s_crc32_ready = true;
 }
 
 static uint32_t bt_calc_crc32(uint8_t prefix, const uint8_t* data, size_t len) {
-    uint32_t crc = bt_crc_byte(0xFFFFFFFFU, prefix);
+    uint32_t crc = 0xFFFFFFFFU;
+    crc = (crc >> 8) ^ s_crc32_table[(crc ^ prefix) & 0xFFU];
     for (size_t i = 0; i < len; ++i) {
-        crc = bt_crc_byte(crc, data[i]);
+        crc = (crc >> 8) ^ s_crc32_table[(crc ^ data[i]) & 0xFFU];
     }
     return ~crc;
 }
@@ -309,7 +483,7 @@ static uint32_t s_dyn_offsets_count = 0;
 static bool     s_dyn_offsets_valid = false;
 
 // Helper: Check if p points to a CMP immediate operand
-static inline bool aob_is_cmp_imm(const uint8_t* p) {
+RING0_FN static inline bool aob_is_cmp_imm(const uint8_t* p) {
     uint8_t b1 = p[-1];
     uint8_t b2 = p[-2];
     uint8_t b3 = p[-3];
@@ -324,7 +498,7 @@ static inline bool aob_is_cmp_imm(const uint8_t* p) {
 #define AOB_SAFE_SCAN_START 0x004E0000UL
 #define AOB_SAFE_SCAN_END   0x00660000UL
 
-static int aob_find_allowlist_offsets(uint64_t base, uint32_t out_offsets[12], uint32_t* out_count, uint32_t* out_lock, uint32_t* out_unlock, struct PatchRequest* req) {
+RING0_FN static int aob_find_allowlist_offsets(uint64_t base, uint32_t out_offsets[12], uint32_t* out_count, uint32_t* out_lock, uint32_t* out_unlock, struct PatchRequest* req) {
     uint32_t raw_vids[12];
     uint32_t vids[8];
     uint32_t pids[8];
@@ -487,7 +661,7 @@ static int aob_find_allowlist_offsets(uint64_t base, uint32_t out_offsets[12], u
  * Ring 0 Kernel Execution callback (invoked via syscall 11 / kexec)
  * Hybrid Multi-Firmware: Verified Table (12.50) + Safe Contextual AOB Scanner (Other FW)
  */
-static int patch_allowlist(void* thread, struct PatchArgs* args) {
+RING0_FN static int patch_allowlist(void* thread, struct PatchArgs* args) {
     (void)thread;
     uint32_t low, high;
     __asm__ volatile("rdmsr" : "=a"(low), "=d"(high) : "c"(0xC0000082));
@@ -748,8 +922,8 @@ struct CapacityArgs {
     struct CapacityRequest* request;
 };
 
-// Helpers: locate SceBtDriver's bt_sdio_lock/unlock, HCI cmd_fn, and `"22"` format string
-static uint64_t bt_find_ro_str(uint64_t base, const char* needle) {
+// Helpers: locate SceBtDriver's bt_sdio_lock/unlock, HCI cmd_fn, `"22"` format string, and link entry
+RING0_FN static uint64_t bt_find_ro_str(uint64_t base, const char* needle) {
     uint64_t nlen = 0;
     while (needle[nlen]) nlen++;
     nlen++; // include NUL
@@ -779,7 +953,7 @@ static uint64_t bt_find_ro_str(uint64_t base, const char* needle) {
     return 0;
 }
 
-static uint64_t bt_find_lock_wrapper(uint64_t base, const char* name) {
+RING0_FN static uint64_t bt_find_lock_wrapper(uint64_t base, const char* name) {
     uint64_t str = bt_find_ro_str(base, name);
     if (!str) return 0;
     const uint64_t bt_lo = base + 0x590000ULL;
@@ -818,7 +992,7 @@ static uint64_t bt_find_lock_wrapper(uint64_t base, const char* name) {
     return 0;
 }
 
-static int find_bt_cmd_fn(uint64_t base, uint64_t* out_cmd, uint64_t* out_fmt22) {
+RING0_FN static int find_bt_cmd_fn(uint64_t base, uint64_t* out_cmd, uint64_t* out_fmt22) {
     const uint64_t bt_lo = base + 0x590000ULL;
     const uint64_t bt_hi = base + 0x5E0000ULL;
 
@@ -878,7 +1052,35 @@ static int find_bt_cmd_fn(uint64_t base, uint64_t* out_cmd, uint64_t* out_fmt22)
     return 0;
 }
 
-static int controller_capacity(void* thread, struct CapacityArgs* args) {
+RING0_FN static uint8_t* bt_find_link_entry(uint64_t base, uint64_t mac, uint8_t** out_ctx) {
+    // Primary verified offset (FW 12.50..13.52), then nearby fallback scan [0x2612000..0x2613000]
+    for (uint32_t pass = 0; pass < 2; ++pass) {
+        uint32_t start = (pass == 0) ? 0x2612550U : 0x2612000U;
+        uint32_t end   = (pass == 0) ? 0x2612550U : 0x2613000U;
+        for (uint32_t cand = start; cand <= end; cand += 8) {
+            if (pass == 1 && cand == 0x2612550U) continue;
+            uint8_t* ctx = *(void* const volatile*)(base + cand);
+            if (!ctx || ((uint64_t)ctx >> 48) != 0xFFFFU) continue;
+
+            for (uint32_t offset = 0x42A8U; offset < 0x185A0U; offset += 0x1588U) {
+                uint8_t* link = ctx + offset;
+                if (*(const volatile uint64_t*)(link + 0x30) != mac) continue;
+                uint8_t* device = *(void* const volatile*)(link + 0x638);
+                if (!device || ((uint64_t)device >> 48) != 0xFFFFU ||
+                    *(const volatile uint16_t*)(device + 0x28) != 0x054CU ||
+                    (*(const volatile uint16_t*)(device + 0x2A) != 0x0CE6U &&
+                     *(const volatile uint16_t*)(device + 0x2A) != 0x0DF2U)) {
+                    break;
+                }
+                if (out_ctx) *out_ctx = ctx;
+                return link;
+            }
+        }
+    }
+    return NULL;
+}
+
+RING0_FN static int controller_capacity(void* thread, struct CapacityArgs* args) {
     (void)thread;
     uint32_t low, high;
     __asm__ volatile("rdmsr" : "=a"(low), "=d"(high) : "c"(0xC0000082));
@@ -888,99 +1090,40 @@ static int controller_capacity(void* thread, struct CapacityArgs* args) {
     struct CapacityRequest* r = args->request;
     if (!r->address || (r->address >> 48) || r->restore > 1) return 22;
 
-    int (*lock)(void) = r->lock_off ? (void*)(base + r->lock_off) : NULL;
-    int (*unlock)(int) = r->unlock_off ? (void*)(base + r->unlock_off) : NULL;
+    uint64_t lock_addr   = bt_find_lock_wrapper(base, "bt_sdio_lock");
+    uint64_t unlock_addr = bt_find_lock_wrapper(base, "bt_sdio_unlock");
+    if (!lock_addr && r->lock_off)     lock_addr   = base + r->lock_off;
+    if (!unlock_addr && r->unlock_off) unlock_addr = base + r->unlock_off;
+
+    int (*lock)(void)   = (lock_addr && unlock_addr) ? (int (*)(void))lock_addr : NULL;
+    int (*unlock)(int)  = (lock_addr && unlock_addr) ? (int (*)(int))unlock_addr : NULL;
 
     uint64_t flags = 0;
     if (lock) {
-        int rc = lock();
-        if (rc) return rc;
+        int lrc = lock();
+        if (lrc) return lrc;
     } else {
         __asm__ volatile("pushfq; popq %0; cli" : "=r"(flags) :: "memory");
     }
 
     int rc = 2; // Link not found
-    uint8_t* found_link = NULL;
-
-    // 1. Primary check: verified context offset 0x2612550 (FW 12.50, 13.02, 13.52)
-    uint8_t* context = *(void**)(base + 0x2612550);
-    if (context && ((uint64_t)context >> 48) == 0xFFFF) {
-        for (uint32_t offset = 0x42A8; offset < 0x185A0; offset += 0x1588) {
-            uint8_t* link = context + offset;
-            if (*(volatile uint64_t*)(link + 0x30) != r->address) continue;
-
-            uint8_t* device = *(void**)(link + 0x638);
-            if (!device || ((uint64_t)device >> 48) != 0xFFFF ||
-                *(volatile uint16_t*)(device + 0x28) != 0x054C ||
-                (*(volatile uint16_t*)(device + 0x2A) != 0x0CE6 &&
-                 *(volatile uint16_t*)(device + 0x2A) != 0x0DF2)) {
-                break;
-            }
-
-            uint32_t* capacity = (void*)(link + 0x1574);
-            if (*capacity != 22 && *capacity != 49 && *capacity != 78 && *capacity != 398 && *capacity != 547) {
+    uint8_t* link = bt_find_link_entry(base, r->address, NULL);
+    if (link) {
+        volatile uint32_t* capacity = (volatile uint32_t*)(link + 0x1574);
+        uint32_t cur = *capacity;
+        if (cur != 22 && cur != 49 && cur != 78 && cur != 398 && cur != 547) {
+            rc = 22;
+        } else if (r->restore) {
+            if (r->original != 22 && r->original != 49 && r->original != 78) {
                 rc = 22;
-                break;
-            }
-
-            found_link = link;
-            if (r->restore) {
-                if (r->original != 22 && r->original != 49 && r->original != 78) {
-                    rc = 22;
-                    break;
-                }
+            } else {
                 *capacity = r->original;
                 rc = 0;
-            } else {
-                r->original = *capacity;
-                *capacity = 547;
-                rc = 0;
             }
-            break;
-        }
-    }
-
-    // 2. Secondary scan: nearby range [0x2612000 .. 0x2613000] if not found at 0x2612550
-    if (!found_link) {
-        for (uint32_t cand = 0x2612000; cand <= 0x2613000; cand += 8) {
-            if (cand == 0x2612550) continue;
-            uint8_t* ctx = *(void**)(base + cand);
-            if (!ctx || ((uint64_t)ctx >> 48) != 0xFFFF) continue;
-
-            for (uint32_t offset = 0x42A8; offset < 0x185A0; offset += 0x1588) {
-                uint8_t* link = ctx + offset;
-                if (*(volatile uint64_t*)(link + 0x30) != r->address) continue;
-
-                uint8_t* device = *(void**)(link + 0x638);
-                if (!device || ((uint64_t)device >> 48) != 0xFFFF ||
-                    *(volatile uint16_t*)(device + 0x28) != 0x054C ||
-                    (*(volatile uint16_t*)(device + 0x2A) != 0x0CE6 &&
-                     *(volatile uint16_t*)(device + 0x2A) != 0x0DF2)) {
-                    break;
-                }
-
-                uint32_t* capacity = (void*)(link + 0x1574);
-                if (*capacity != 22 && *capacity != 49 && *capacity != 78 && *capacity != 398 && *capacity != 547) {
-                    rc = 22;
-                    break;
-                }
-
-                found_link = link;
-                if (r->restore) {
-                    if (r->original != 22 && r->original != 49 && r->original != 78) {
-                        rc = 22;
-                        break;
-                    }
-                    *capacity = r->original;
-                    rc = 0;
-                } else {
-                    r->original = *capacity;
-                    *capacity = 547;
-                    rc = 0;
-                }
-                break;
-            }
-            if (found_link) break;
+        } else {
+            r->original = cur;
+            *capacity = 547;
+            rc = 0;
         }
     }
 
@@ -992,7 +1135,7 @@ static int controller_capacity(void* thread, struct CapacityArgs* args) {
     return rc;
 }
 
-static int bt_tune_link_cb(void* thread, struct BtTuneArgs* args) {
+RING0_FN static int bt_tune_link_cb(void* thread, struct BtTuneArgs* args) {
     (void)thread;
     uint32_t low, high;
     __asm__ volatile("rdmsr" : "=a"(low), "=d"(high) : "c"(0xC0000082));
@@ -1018,50 +1161,45 @@ static int bt_tune_link_cb(void* thread, struct BtTuneArgs* args) {
     int lrc = lock();
     if (lrc) { r->out_stage = -20; return lrc; }
 
-    uint8_t* context = *(void**)(base + 0x2612550);
-    if (context && ((uint64_t)context >> 48) == 0xFFFF) {
-        for (uint32_t offset = 0x42A8; offset < 0x185A0; offset += 0x1588) {
-            uint8_t* link = context + offset;
-            if (*(volatile uint64_t*)(link + 0x30) != r->address) continue;
-
-            r->out_conn_state         = *(const volatile uint32_t*)(link + 0x1560);
-            r->out_conn_policy_before = *(const volatile uint32_t*)(link + 0x1564);
-            r->out_conn_policy_after  = r->out_conn_policy_before;
-            r->out_handle             = *(const volatile uint16_t*)(link + 0x48);
-            for (uint32_t ch = 0x650; ch < 0xad0; ch += 0x90) {
-                if (*(const volatile uint16_t*)(link + ch + 0x3c) == 0x0013) {
-                    r->out_l2cap_cid = *(const volatile uint16_t*)(link + ch + 0x40);
-                    r->out_l2cap_mtu = *(const volatile uint32_t*)(link + ch + 0x0c);
-                    break;
-                }
+    uint8_t* context = NULL;
+    uint8_t* link = bt_find_link_entry(base, r->address, &context);
+    if (link && context) {
+        r->out_conn_state         = *(const volatile uint32_t*)(link + 0x1560);
+        r->out_conn_policy_before = *(const volatile uint32_t*)(link + 0x1564);
+        r->out_conn_policy_after  = r->out_conn_policy_before;
+        r->out_handle             = *(const volatile uint16_t*)(link + 0x48);
+        for (uint32_t ch = 0x650; ch < 0xad0; ch += 0x90) {
+            if (*(const volatile uint16_t*)(link + ch + 0x3c) == 0x0013) {
+                r->out_l2cap_cid = *(const volatile uint16_t*)(link + ch + 0x40);
+                r->out_l2cap_mtu = *(const volatile uint32_t*)(link + ch + 0x0c);
+                break;
             }
-            if (r->out_handle != 0) {
-                const char* fmt22 = (const char*)fmt_addr;
-                const char* fmt2  = fmt22 + 1; // "2\0"
-                if (r->enable_audio) {
-                    // Wide ACL packets (0x3C18) + disable/exit Sniff mode for smooth 547B audio streaming
-                    r->out_pkt_rc = cmd(context, 0x040FU, fmt22, (unsigned)r->out_handle, 0x3C18U);
-                    if (r->out_pkt_rc >= 0) {
-                        *(volatile uint32_t*)(link + 0x1564) = 0x3C18U;
-                        r->out_conn_policy_after = 0x3C18U;
-                    }
-                    r->out_lps_rc   = cmd(context, 0x080DU, fmt22, (unsigned)r->out_handle, 0x0001U);
-                    r->out_sniff_rc = cmd(context, 0x0804U, fmt2,  (unsigned)r->out_handle);
-                } else {
-                    // Restore standard PS4 packet types (0x3318) + re-enable Sniff power-save mode
-                    r->out_pkt_rc = cmd(context, 0x040FU, fmt22, (unsigned)r->out_handle, 0x3318U);
-                    if (r->out_pkt_rc >= 0) {
-                        *(volatile uint32_t*)(link + 0x1564) = 0x3318U;
-                        r->out_conn_policy_after = 0x3318U;
-                    }
-                    r->out_lps_rc   = cmd(context, 0x080DU, fmt22, (unsigned)r->out_handle, 0x0005U);
-                    r->out_sniff_rc = 0;
+        }
+        if (r->out_handle != 0) {
+            const char* fmt22 = (const char*)fmt_addr;
+            const char* fmt2  = fmt22 + 1; // "2\0"
+            if (r->enable_audio) {
+                // Full EDR ACL packets (0xCC18: enables 2-DH5 679B & 3-DH5 1021B) + disable/exit Sniff
+                r->out_pkt_rc = cmd(context, 0x040FU, fmt22, (unsigned)r->out_handle, 0xCC18U);
+                if (r->out_pkt_rc >= 0) {
+                    *(volatile uint32_t*)(link + 0x1564) = 0xCC18U;
+                    r->out_conn_policy_after = 0xCC18U;
                 }
-                r->out_stage = 1;
+                r->out_lps_rc   = cmd(context, 0x080DU, fmt22, (unsigned)r->out_handle, 0x0001U);
+                r->out_sniff_rc = cmd(context, 0x0804U, fmt2,  (unsigned)r->out_handle);
             } else {
-                r->out_stage = -30;
+                // Restore standard PS4 packet types (0x3318) + re-enable Sniff power-save mode
+                r->out_pkt_rc = cmd(context, 0x040FU, fmt22, (unsigned)r->out_handle, 0x3318U);
+                if (r->out_pkt_rc >= 0) {
+                    *(volatile uint32_t*)(link + 0x1564) = 0x3318U;
+                    r->out_conn_policy_after = 0x3318U;
+                }
+                r->out_lps_rc   = cmd(context, 0x080DU, fmt22, (unsigned)r->out_handle, 0x0005U);
+                r->out_sniff_rc = 0;
             }
-            break;
+            r->out_stage = 1;
+        } else {
+            r->out_stage = -30;
         }
     }
 
@@ -1069,14 +1207,12 @@ static int bt_tune_link_cb(void* thread, struct BtTuneArgs* args) {
     return 0;
 }
 
-void bt_driver_set_audio_link_mode(uint64_t mac, bool audio_active) {
-    if (!mac) return;
-    BtDevice *dev = bt_dev_find(mac);
-    if (!dev || !dev->connected) return;
+static void bt_set_audio_link_mode_internal(BtDevice *dev, bool audio_active) {
+    if (!dev || !dev->address) return;
 
     struct BtTuneRequest treq;
     memset(&treq, 0, sizeof(treq));
-    treq.address      = mac;
+    treq.address      = dev->address;
     treq.enable_audio = audio_active ? 1U : 0U;
     long trc = daemon_syscall(SYS_KEXEC, (long)bt_tune_link_cb, (long)&treq, 0);
     daemon_log(LOG_LEVEL_INFO,
@@ -1356,7 +1492,7 @@ static void decode_dualsense_bt_report(BtDevice* dev, const uint8_t* report, siz
         if (cap_rc == 0) {
             daemon_log(LOG_LEVEL_INFO, "DualSense BT (0x%llX): kernel link capacity patched to 547 bytes (orig=%u)",
                        (unsigned long long)dev->address, dev->original_capacity);
-            bt_send_rumble_dev(dev, 0, 0, dev->last_color, dev->last_led_brightness);
+            bt_tx_wake();
         } else {
             daemon_log(LOG_LEVEL_INFO, "DualSense BT (0x%llX): kernel link capacity patch unavailable (rc=%d), 10-byte mode",
                        (unsigned long long)dev->address, cap_rc);
@@ -1438,15 +1574,6 @@ static void decode_dualsense_bt_report(BtDevice* dev, const uint8_t* report, siz
             vpad_set_battery_slot(dev->vpad_slot, ps4_charge_status, battery_pct);
         }
 
-        static uint64_t s_last_battery_update = 0;
-        if (s_last_battery_update == 0 || dev->last_input_time - s_last_battery_update >= 60000000ULL) {
-            s_last_battery_update = dev->last_input_time;
-            daemon_log(LOG_LEVEL_INFO, "DualSense BT 0x%llX Battery: %d%% (status=%s)",
-                       (unsigned long long)dev->address,
-                       battery_pct,
-                       battery_status == 1 ? "Charging" : (battery_status == 2 ? "Full" : "Discharging"));
-        }
-
         float dt = 0.0f;
         if (dev->last_motion_time > 0 && dev->last_input_time > dev->last_motion_time) {
             dt = (float)(dev->last_input_time - dev->last_motion_time) / 1000000.0f;
@@ -1509,57 +1636,61 @@ static void bt_check_timeouts(void) {
 }
 
 // -------------------------------------------------------------
-// Non-Blocking Polling Step (250 Hz Daemon Loop)
+// Shared Input Report Dispatch & Non-Blocking Polling (250 Hz)
 // -------------------------------------------------------------
 
-void bt_driver_poll_step(void) {
-    if (!s_bt_running || s_bt_fd < 0 || s_bt_queue < 0) return;
-
-    bt_check_timeouts();
-
-    uint64_t now_us = daemon_sys_time_us();
-
-    // One-shot Bluetooth output init (exit pairing animation, then apply initial PS4 lightbar/LEDs once)
-    for (int i = 0; i < BT_MAX_DEVICES; ++i) {
-        BtDevice *dev = &s_devices[i];
-        if (dev->connected && dev->address && dev->capacity_patched && !dev->output_unsupported &&
-            (!dev->initialized_output || !dev->applied_initial_leds)) {
-            if (now_us - dev->last_output_time >= 20000ULL) {
-                bt_send_rumble_dev(dev, 0, 0, dev->last_color, dev->last_led_brightness);
-            }
+static void bt_handle_input_packet(BtDevice *dev, const uint8_t *report, long result,
+                                   const char *src_tag, uint32_t *drop_counter) {
+    if (result == 43 && report[0] == 41 && report[2] == 5) {
+        int rc = dualsense_calibration_bluetooth(report + 2, 41, &dev->calibration);
+        if (rc == 0) {
+            dev->calibration_valid = true;
+            daemon_log(LOG_LEVEL_INFO, "DualSense BT (0x%llX): factory calibration loaded",
+                       (unsigned long long)dev->address);
+        } else {
+            daemon_log(LOG_LEVEL_WARN, "DualSense BT (0x%llX): calibration decode failed (rc=%d)",
+                       (unsigned long long)dev->address, rc);
         }
-
-        // Request factory IMU (gyro/accel) calibration (Feature Report 0x05) once after init
-        if (dev->connected && dev->address && dev->capacity_patched && dev->applied_initial_leds &&
-            !dev->calibration_valid && dev->calibration_attempts < 3 &&
-            (now_us - dev->last_calibration_attempt >= 250000ULL)) {
-            dev->last_calibration_attempt = now_us;
-            dev->calibration_attempts++;
-            struct {
-                uint64_t address;
-                uint8_t  report_id;
-                uint8_t  reserved[7];
-            } freq;
-            memset(&freq, 0, sizeof(freq));
-            freq.address = dev->address;
-            freq.report_id = 0x05;
-            long frc = daemon_syscall(SYS_IOCTL, s_bt_fd, BT_IOCTL_GET_FEATURE, (long)&freq);
-            daemon_log(LOG_LEVEL_INFO, "DualSense BT (0x%llX): GET_FEATURE 0x05 attempt #%u = %ld",
-                       (unsigned long long)dev->address, (unsigned)dev->calibration_attempts, frc);
-        }
-
-        // Sync native PS4 3.5mm jack state once user binding has settled (~1.5s after connect)
-        if (dev->connected && dev->vpad_slot >= 0 && dev->applied_initial_leds &&
-            dev->jack_seen_init && (now_us - dev->connected_time_us >= 1500000ULL)) {
-            uint8_t want_jack = (dev->jack_state & 0x01) ? 1 : 0;
-            vpad_set_jack_slot(dev->vpad_slot, want_jack);
-        }
+        return;
     }
+
+    if (result >= 2 && result <= 80 && report[0] + 2 == result &&
+        (report[1] == 0x1F || report[2] == 0x01 || report[2] == 0x31)) {
+        dev->reports_seen++;
+        if (dev->reports_seen <= 5) {
+            daemon_log(LOG_LEVEL_INFO, "DualSense BT (0x%llX): input packet #%u (res=%ld, id=0x%02X, len=%zu)",
+                       (unsigned long long)dev->address, dev->reports_seen, result,
+                       (report + 2)[0], (size_t)(result - 2));
+        }
+        decode_dualsense_bt_report(dev, report + 2, (size_t)(result - 2));
+        return;
+    }
+
+    if (*drop_counter < 5 || (*drop_counter % 500 == 0)) {
+        daemon_log(LOG_LEVEL_INFO, "DualSense BT (0x%llX): %s packet skipped (res=%ld, rep[0]=%u, rep[1]=0x%02X, rep[2]=0x%02X)",
+                   (unsigned long long)dev->address, src_tag, result,
+                   (unsigned)report[0], report[1], report[2]);
+    }
+    (*drop_counter)++;
+}
+
+static void bt_flush_pending_audio_log(void);
+
+bool bt_driver_stop_watch_active(void) {
+    return s_stop_watch_ok;
+}
+
+void bt_driver_wait_and_poll(int timeout_ms, bool *out_stop_changed) {
+    if (out_stop_changed) *out_stop_changed = false;
+    if (!s_bt_running || s_bt_fd < 0 || s_bt_queue < 0) return;
 
     struct {
         long seconds;
         long nanoseconds;
-    } timeout = { 0, 0 };
+    } timeout;
+    if (timeout_ms < 0) timeout_ms = 0;
+    timeout.seconds     = timeout_ms / 1000;
+    timeout.nanoseconds = (long)(timeout_ms % 1000) * 1000000L;
 
     struct {
         uint64_t ident;
@@ -1568,12 +1699,27 @@ void bt_driver_poll_step(void) {
         uint32_t fflags;
         long     data;
         void*    udata;
-    } event;
+    } events[4];
 
-    long ready = daemon_sys_call6(SYS_KEVENT, s_bt_queue, 0, 0, (long)&event, 1, (long)&timeout);
-    if (ready <= 0) {
-        // Fallback poll: if bthid missed an edge-triggered kevent notification (e.g. after Feature Report 0x05),
-        // directly check ioctl 0x80206233UL for known devices when quiet for >= 16ms.
+    static uint32_t s_fallback_drop_cnt = 0;
+    static uint32_t s_kevent_drop_cnt = 0;
+
+    long ready = daemon_sys_call6(SYS_KEVENT, s_bt_queue, 0, 0, (long)events, 4, (long)&timeout);
+
+    bool bt_readable = false;
+    for (long e = 0; e < ready; ++e) {
+        if (events[e].filter == KQ_EVFILT_VNODE) {
+            if (out_stop_changed) *out_stop_changed = true;
+        } else if (events[e].filter == KQ_EVFILT_READ && events[e].ident == (uint64_t)s_bt_fd) {
+            bt_readable = true;
+        }
+    }
+
+    uint64_t now_us = daemon_sys_time_us();
+
+    if (!bt_readable) {
+        // Fallback poll on timeout: if bthid missed an edge-triggered kevent notification
+        // (e.g. after Feature Report 0x05), directly check ioctl 0x80206233UL when quiet >= 16ms.
         for (int i = 0; i < BT_MAX_DEVICES; ++i) {
             BtDevice *dev = &s_devices[i];
             if (!dev->address || (now_us - dev->last_input_time < 16000ULL)) continue;
@@ -1592,32 +1738,7 @@ void bt_driver_poll_step(void) {
                 if (result != dev->last_raw_len || memcmp(report, dev->last_raw_report, (size_t)result) != 0) {
                     memcpy(dev->last_raw_report, report, (size_t)result);
                     dev->last_raw_len = result;
-                    if (result == 43 && report[0] == 41 && report[2] == 5) {
-                        int rc = dualsense_calibration_bluetooth(report + 2, 41, &dev->calibration);
-                        if (rc == 0) {
-                            dev->calibration_valid = true;
-                            daemon_log(LOG_LEVEL_INFO, "DualSense BT (0x%llX): factory calibration loaded",
-                                       (unsigned long long)dev->address);
-                        } else {
-                            daemon_log(LOG_LEVEL_WARN, "DualSense BT (0x%llX): calibration decode failed (rc=%d)",
-                                       (unsigned long long)dev->address, rc);
-                        }
-                    } else if (result >= 2 && result <= 80 && report[0] + 2 == result &&
-                               (report[1] == 0x1F || report[2] == 0x01 || report[2] == 0x31)) {
-                        dev->reports_seen++;
-                        if (dev->reports_seen <= 5) {
-                            daemon_log(LOG_LEVEL_INFO, "DualSense BT (0x%llX): input packet #%u (res=%ld, id=0x%02X, len=%zu)",
-                                       (unsigned long long)dev->address, dev->reports_seen, result, (report + 2)[0], (size_t)(result - 2));
-                        }
-                        decode_dualsense_bt_report(dev, report + 2, (size_t)(result - 2));
-                    } else {
-                        static uint32_t s_fallback_drop_cnt = 0;
-                        if (s_fallback_drop_cnt < 5 || (s_fallback_drop_cnt % 500 == 0)) {
-                            daemon_log(LOG_LEVEL_INFO, "DualSense BT (0x%llX): fallback packet skipped (res=%ld, rep[0]=%u, rep[1]=0x%02X, rep[2]=0x%02X)",
-                                       (unsigned long long)dev->address, result, (unsigned)report[0], report[1], report[2]);
-                        }
-                        s_fallback_drop_cnt++;
-                    }
+                    bt_handle_input_packet(dev, report, result, "fallback", &s_fallback_drop_cnt);
                 }
             }
         }
@@ -1658,6 +1779,11 @@ void bt_driver_poll_step(void) {
                         existing->capacity_patched = false;
                         existing->output_errors = 0;
                         existing->output_unsupported = false;
+                        existing->want_audio = false;
+                        existing->jack_reported = false;
+                        existing->jack_seen_init = false;
+                        existing->out_has_base = false;
+                        existing->pending_dirty = 0;
                     }
                 }
 
@@ -1683,41 +1809,70 @@ void bt_driver_poll_step(void) {
                     }
                     memcpy(dev->last_raw_report, report, (size_t)result);
                     dev->last_raw_len = result;
+                    bt_handle_input_packet(dev, report, result, "kevent", &s_kevent_drop_cnt);
+                }
+            }
+        }
+    }
 
-                    if (result == 43 && report[0] == 41 && report[2] == 5) {
-                        int rc = dualsense_calibration_bluetooth(report + 2, 41, &dev->calibration);
-                        if (rc == 0) {
-                            dev->calibration_valid = true;
-                            daemon_log(LOG_LEVEL_INFO, "DualSense BT (0x%llX): factory calibration loaded",
-                                       (unsigned long long)address);
-                        } else {
-                            daemon_log(LOG_LEVEL_WARN, "DualSense BT (0x%llX): calibration decode failed (rc=%d)",
-                                       (unsigned long long)address, rc);
-                        }
-                    } else if (result >= 2 && result <= 80 && report[0] + 2 == result &&
-                               (report[1] == 0x1F || report[2] == 0x01 || report[2] == 0x31)) {
-                        dev->reports_seen++;
-                        if (dev->reports_seen <= 5) {
-                            daemon_log(LOG_LEVEL_INFO, "DualSense BT (0x%llX): input packet #%u (res=%ld, id=0x%02X, len=%zu)",
-                                       (unsigned long long)address, dev->reports_seen, result, (report + 2)[0], (size_t)(result - 2));
-                        }
-                        decode_dualsense_bt_report(dev, report + 2, (size_t)(result - 2));
+    bt_flush_pending_audio_log();
+    bt_check_timeouts();
+
+    now_us = daemon_sys_time_us();
+    for (int i = 0; i < BT_MAX_DEVICES; ++i) {
+        BtDevice *dev = &s_devices[i];
+
+        // Request factory IMU (gyro/accel) calibration (Feature Report 0x05) once after init
+        if (dev->connected && dev->address && dev->capacity_patched && dev->applied_initial_leds &&
+            !dev->calibration_valid && dev->calibration_attempts < 3 &&
+            (now_us - dev->last_calibration_attempt >= 250000ULL)) {
+            dev->last_calibration_attempt = now_us;
+            dev->calibration_attempts++;
+            struct {
+                uint64_t address;
+                uint8_t  report_id;
+                uint8_t  reserved[7];
+            } freq;
+            memset(&freq, 0, sizeof(freq));
+            freq.address = dev->address;
+            freq.report_id = 0x05;
+            long frc = daemon_syscall(SYS_IOCTL, s_bt_fd, BT_IOCTL_GET_FEATURE, (long)&freq);
+            daemon_log(LOG_LEVEL_INFO, "DualSense BT (0x%llX): GET_FEATURE 0x05 attempt #%u = %ld",
+                       (unsigned long long)dev->address, (unsigned)dev->calibration_attempts, frc);
+        }
+
+        // Sync native PS4 3.5mm jack state once user binding has settled (~1.5s after connect)
+        if (dev->connected && dev->vpad_slot >= 0 && dev->applied_initial_leds &&
+            dev->jack_seen_init && (now_us - dev->connected_time_us >= 1500000ULL)) {
+            bool want_jack = (dev->jack_state & 0x01) != 0;
+            if (want_jack && !dev->jack_reported && !bt_audio_is_active()) {
+                uint64_t bt_id = vpad_get_bt_id_slot(dev->vpad_slot);
+                if (bt_id != 0) {
+                    bt_audio_start(bt_id);
+                    if (vpad_set_jack_slot(dev->vpad_slot, 1) == 0) {
+                        dev->jack_reported = true;
+                        bt_out_update_audio_cfg(dev, true, true, false, 0);
+                        dev->audio_gen++;
+                        __sync_synchronize();
+                        dev->want_audio = true;
+                        bt_tx_wake();
                     } else {
-                        static uint32_t s_kevent_drop_cnt = 0;
-                        if (s_kevent_drop_cnt < 5 || (s_kevent_drop_cnt % 500 == 0)) {
-                            daemon_log(LOG_LEVEL_INFO, "DualSense BT (0x%llX): kevent packet skipped (res=%ld, rep[0]=%u, rep[1]=0x%02X, rep[2]=0x%02X)",
-                                       (unsigned long long)address, result, (unsigned)report[0], report[1], report[2]);
-                        }
-                        s_kevent_drop_cnt++;
+                        bt_audio_stop();
                     }
                 }
+            } else if (!want_jack && dev->jack_reported) {
+                vpad_set_jack_slot(dev->vpad_slot, 0);
+                dev->jack_reported = false;
+                bt_out_update_audio_cfg(dev, true, false, false, 0);
+                dev->want_audio = false;
+                __sync_synchronize();
+                bt_tx_wake();
             }
         }
     }
 
     // Idle-only Virtual DS4 keep-alive: runs AFTER draining fresh Bluetooth reports and
     // ONLY when quiet for >= 16ms so stale stick frames are never injected during live input.
-    now_us = daemon_sys_time_us();
     for (int i = 0; i < BT_MAX_DEVICES; ++i) {
         BtDevice *dev = &s_devices[i];
         if (dev->vpad_slot < 0 || !dev->connected) continue;
@@ -1751,6 +1906,7 @@ void bt_driver_poll_step(void) {
 
 int bt_driver_init(void) {
     daemon_log(LOG_LEVEL_INFO, "Initializing DualSense Bluetooth Subsystem (up to %d controllers)...", BT_MAX_DEVICES);
+    bt_crc32_init();
     bt_devices_reset();
 
     // 1. Verify firmware version (sceKernelGetSystemSwVersion)
@@ -1804,16 +1960,16 @@ int bt_driver_init(void) {
         return -3;
     }
 
-    // 4. Watch EVFILT_READ on s_bt_fd via kevent
+    // 4. Watch EVFILT_READ on s_bt_fd and EVFILT_VNODE on /data/dualsenseps4 via kqueue
     struct {
         uint64_t ident;
-        short    filter; // EVFILT_READ = -1
-        uint16_t flags;  // EV_ADD = 1
+        short    filter;
+        uint16_t flags;
         uint32_t fflags;
         long     data;
         void*    udata;
     } change = {
-        (uint64_t)s_bt_fd, -1, 1, 0, 0, NULL
+        (uint64_t)s_bt_fd, KQ_EVFILT_READ, KQ_EV_ADD, 0, 0, NULL
     };
     long kevent_rc = daemon_sys_call6(SYS_KEVENT, s_bt_queue, (long)&change, 1, 0, 0, 0);
     daemon_log(LOG_LEVEL_INFO, "watch_read = %ld", kevent_rc);
@@ -1823,6 +1979,34 @@ int bt_driver_init(void) {
         daemon_sys_close(s_bt_fd);
         s_bt_fd = -1;
         return -4;
+    }
+
+    s_stop_watch_ok = false;
+    s_stop_dir_fd = daemon_sys_open("/data/dualsenseps4", 0 /* O_RDONLY */, 0);
+    if (s_stop_dir_fd < 0) {
+        s_stop_dir_fd = daemon_sys_open("/user/data/dualsenseps4", 0 /* O_RDONLY */, 0);
+    }
+    if (s_stop_dir_fd >= 0) {
+        struct {
+            uint64_t ident;
+            short    filter;
+            uint16_t flags;
+            uint32_t fflags;
+            long     data;
+            void*    udata;
+        } vchange = {
+            (uint64_t)s_stop_dir_fd, KQ_EVFILT_VNODE,
+            (uint16_t)(KQ_EV_ADD | KQ_EV_CLEAR),
+            KQ_NOTE_WRITE | KQ_NOTE_EXTEND | KQ_NOTE_RENAME,
+            0, NULL
+        };
+        long vrc = daemon_sys_call6(SYS_KEVENT, s_bt_queue, (long)&vchange, 1, 0, 0, 0);
+        s_stop_watch_ok = (vrc == 0);
+        daemon_log(LOG_LEVEL_INFO, "watch_stop_dir (EVFILT_VNODE) = %ld (fd=%d)", vrc, s_stop_dir_fd);
+        if (!s_stop_watch_ok) {
+            daemon_sys_close(s_stop_dir_fd);
+            s_stop_dir_fd = -1;
+        }
     }
 
     // 5. Subscribe to Bluetooth controller read stream with mask
@@ -1873,6 +2057,30 @@ int bt_driver_init(void) {
     s_bt_registered = true;
     s_bt_running = true;
 
+    // Initialize condvar/mutex for event-driven TX wakeup when headphones are off
+    s_tx_sync_ok = false;
+    s_tx_signaled = false;
+    if (daemon_kernel_mutex_init(&s_tx_mtx, "ds_tx_m") == 0 &&
+        daemon_kernel_cond_init(&s_tx_cond, "ds_tx_c") == 0) {
+        s_tx_sync_ok = true;
+        daemon_log(LOG_LEVEL_INFO, "DualSense BT: event-driven TX condvar ready");
+    } else {
+        daemon_kernel_cond_destroy(&s_tx_cond);
+        daemon_kernel_mutex_destroy(&s_tx_mtx);
+    }
+
+    // Start the single unified Bluetooth TX thread (owns all 0x31 and 0x39 sends)
+    s_tx_running = true;
+    int trc = daemon_kernel_thread_create(&s_tx_thread, bt_tx_thread_main, NULL, "ds_bt_tx");
+    if (trc != 0) {
+        daemon_log(LOG_LEVEL_ERROR, "DualSense BT: scePthreadCreate(ds_bt_tx) failed (0x%X)", trc);
+        s_tx_running = false;
+        s_tx_thread = NULL;
+    } else {
+        int prc = daemon_kernel_thread_setprio(s_tx_thread, 256);
+        daemon_log(LOG_LEVEL_INFO, "DualSense BT: ds_bt_tx prio=256 rc=0x%X", (unsigned)prc);
+    }
+
     // Read PS4 native Settings > Power Save > Set Time Until Controllers Turn Off
     bt_driver_refresh_ps4_idle_setting();
 
@@ -1887,6 +2095,24 @@ void bt_driver_shutdown(void) {
     daemon_log(LOG_LEVEL_INFO, "Shutting down DualSense Bluetooth Subsystem...");
     s_bt_running = false;
 
+    if (s_tx_running) {
+        for (int i = 0; i < BT_MAX_DEVICES; ++i) {
+            s_devices[i].want_audio = false;
+        }
+        s_tx_running = false;
+        bt_tx_wake();
+        if (s_tx_thread) {
+            daemon_kernel_thread_join(s_tx_thread);
+            s_tx_thread = NULL;
+        }
+    }
+
+    if (s_tx_sync_ok) {
+        daemon_kernel_cond_destroy(&s_tx_cond);
+        daemon_kernel_mutex_destroy(&s_tx_mtx);
+        s_tx_sync_ok = false;
+    }
+
     if (s_bt_registered && s_bt_fd >= 0) {
         for (int i = 0; i < s_bt_reg_count; ++i) {
             bt_unregister_pair(SONY_VID, SONY_DUALSENSE_PID);
@@ -1900,6 +2126,12 @@ void bt_driver_shutdown(void) {
     }
 
     apply_kernel_allowlist_patch(1 /* restore */, s_current_fw_bcd);
+
+    if (s_stop_dir_fd >= 0) {
+        daemon_sys_close(s_stop_dir_fd);
+        s_stop_dir_fd = -1;
+        s_stop_watch_ok = false;
+    }
 
     if (s_bt_queue >= 0) {
         daemon_sys_close(s_bt_queue);
@@ -1927,117 +2159,78 @@ int bt_driver_connected_count(void) {
     return count;
 }
 
-static void bt_send_rumble_dev(BtDevice* dev, uint8_t large, uint8_t small, const uint8_t color[3], uint8_t led_brightness) {
-    if (!dev || !dev->connected || s_bt_fd < 0 || !dev->address) return;
-    if (dev->output_unsupported || !dev->capacity_patched) return;
+// -------------------------------------------------------------
+// Unified Bluetooth Output Pipeline (Single TX Thread)
+// Owns 100% of /dev/bt 0x80206232 sends (both 0x31 and combined 0x39).
+// Per-field valid_flag0/1/2 matching Sony hid-playstation.c dualsense_output_worker().
+// -------------------------------------------------------------
 
-    dev->last_output_time = daemon_sys_time_us();
-    dev->last_led_brightness = (led_brightness <= 2) ? led_brightness : 0;
-    if (color) {
-        dev->last_color[0] = color[0];
-        dev->last_color[1] = color[1];
-        dev->last_color[2] = color[2];
-    }
+static void pack_dualsense_state(const BtDevice *dev, const BtOutState *st,
+                                 bool is_init_packet, uint32_t dirty_mask,
+                                 bool clear_all, uint8_t dst[63]) {
+    memset(dst, 0, 63);
 
-    uint8_t out[78];
-    memset(out, 0, sizeof(out));
-
-    out[0] = 0x31;                  // Extended BT Output Report ID
-    out[2] = 0x10;
-
-    bool is_init_packet = !dev->initialized_output;
     if (is_init_packet) {
         // First output report: exit DualSense Bluetooth pairing lightbar fade animation
-        out[41] = 0x02;
-        out[44] = 0x02;
-    } else {
-        // Pure 1:1 passthrough (0..255) into DualSense v2 DS4-compatible vibration mode
-        out[3] = 0x02 | 0x0C;       // Haptics select (0x02) + Trigger effects (0x0C)
-        out[4] = 0x14 | 0x02;       // Player Indicator (0x10) | Lightbar (0x04) | Power Save Control (0x02)
-        out[5] = small;             // Weak motor (raw 0..255 passthrough)
-        out[6] = large;             // Strong motor (raw 0..255 passthrough)
-        out[12] = 0x10;             // Keep unused onboard mic muted for battery savings
-        out[41] |= 0x04 | 0x01;     // COMPATIBLE_VIBRATION2 (0x04) | LED_BRIGHTNESS_CONTROL_ENABLE (0x01)
+        dst[38] = 0x02;
+        dst[41] = 0x02;
+        return;
+    }
 
-        // Adaptive triggers off (standard smooth DS4 trigger feel)
-        out[13] = 0x05;
-        out[24] = 0x05;
+    if (dirty_mask & DS_DIRTY_RUMBLE) {
+        dst[0]  |= 0x02; // Haptics select (classic rumble mode)
+        dst[38] |= 0x04; // COMPATIBLE_VIBRATION2 (v2 DS4-compatible motors)
+        dst[2]   = clear_all ? 0 : st->small;
+        dst[3]   = clear_all ? 0 : st->large;
+    }
 
-        // Player indicator LED brightness (0=High, 1=Medium, 2=Low - matches PS4 LightBarBaseBrightness)
-        out[45] = dev->last_led_brightness;
+    if (dirty_mask & DS_DIRTY_INIT_CFG) {
+        dst[0]  |= 0x0C; // Trigger effects (off -> smooth standard DS4 feel)
+        dst[1]  |= 0x02; // Power Save Control
+        dst[9]   = 0x10; // Keep unused onboard mic muted for battery savings
+        dst[10]  = 0x05;
+        dst[21]  = 0x05;
+    }
 
-        // Player indicator LEDs (Player 1..4)
+    if (dirty_mask & DS_DIRTY_AUDIO) {
+        dst[0] |= 0xF0;  // Mic vol + HP vol + Spk vol + audio routing path
+        dst[1] |= 0x80;  // Audio control 2 (preamp)
+        if (st->hp_audio_en && !clear_all) {
+            dst[4]  = (st->hp_vol <= 0x7F) ? st->hp_vol : 0x7F;
+            dst[5]  = 0x64;
+            dst[6]  = 0x00;
+            dst[7]  = 0x09; // Route stereo audio to 3.5mm headphone jack
+            dst[37] = 0x02; // Headphone preamp
+        } else {
+            dst[4]  = 0x00;
+            dst[7]  = 0x00;
+        }
+    }
+
+    if (dirty_mask & DS_DIRTY_LEDS) {
+        dst[1]  |= 0x10; // Player indicator LEDs
+        dst[38] |= 0x01; // LED_BRIGHTNESS_CONTROL_ENABLE
+        dst[42]  = st->led_brightness;
+
         int slot = vpad_get_assigned_slot_num(dev->vpad_slot);
-        if (slot == 2)      out[46] = 0x0A;
-        else if (slot == 3) out[46] = 0x15;
-        else if (slot == 4) out[46] = 0x1B;
-        else                out[46] = 0x04;
-
-        // Pure 1:1 PS4 lightbar RGB passthrough
-        out[47] = dev->last_color[0];
-        out[48] = dev->last_color[1];
-        out[49] = dev->last_color[2];
+        if (slot == 2)      dst[43] = 0x0A;
+        else if (slot == 3) dst[43] = 0x15;
+        else if (slot == 4) dst[43] = 0x1B;
+        else                dst[43] = 0x04;
     }
 
-    while (__sync_lock_test_and_set(&dev->out_lock, 1)) {
-        __asm__ volatile("pause");
-    }
-
-    out[1] = (dev->rumble_seq & 0x0F) << 4;
-
-    // Compute CRC32 checksum for Bluetooth output packet
-    uint32_t crc = bt_calc_crc32(0xA2, out, 74);
-    for (unsigned i = 0; i < 4; ++i) {
-        out[74 + i] = (uint8_t)(crc >> (8 * i));
-    }
-
-    // Send Bluetooth output request via ioctl addressed directly to this controller
-    struct {
-        uint64_t address;
-        void* buffer;
-        uint64_t size;
-        uint64_t report_id;
-    } req = { dev->address, out, 78, 0x31 };
-
-    long rc = daemon_syscall(SYS_IOCTL, s_bt_fd, 0x80206232UL, (long)&req);
-    if (rc == 0) {
-        dev->rumble_seq = (dev->rumble_seq + 1) & 0x0F;
-    }
-    __sync_lock_release(&dev->out_lock);
-
-    if (rc == 0) {
-        dev->initialized_output = true;
-        if (!is_init_packet) {
-            dev->applied_initial_leds = true;
-        }
-        dev->output_errors = 0;
-    } else if ((uint32_t)rc != 0x802F3707U) {
-        if (++dev->output_errors >= 3) {
-            dev->output_unsupported = true;
-            daemon_log(LOG_LEVEL_WARN, "DualSense BT (0x%llX): disabling output reports after error 0x%lX",
-                       (unsigned long long)dev->address, rc);
+    if (dirty_mask & DS_DIRTY_LIGHTBAR) {
+        dst[1] |= 0x04; // Lightbar RGB
+        if (!clear_all) {
+            dst[44] = st->color[0];
+            dst[45] = st->color[1];
+            dst[46] = st->color[2];
         }
     }
 }
 
-uint64_t bt_driver_get_mac_for_slot(int vpad_slot) {
-    if (vpad_slot < 0) return 0;
-    for (int i = 0; i < BT_MAX_DEVICES; ++i) {
-        if (s_devices[i].connected && s_devices[i].vpad_slot == vpad_slot) {
-            return s_devices[i].address;
-        }
-    }
-    return 0;
-}
-
-long bt_driver_send_audio_report(uint64_t mac, uint8_t report_id, uint8_t *buf, size_t len) {
-    if (!mac || !buf || len < 8 || s_bt_fd < 0) return -1;
-    BtDevice *dev = bt_dev_find(mac);
-    if (!dev || !dev->connected || !dev->capacity_patched || dev->output_unsupported) return -2;
-
-    while (__sync_lock_test_and_set(&dev->out_lock, 1)) {
-        __asm__ volatile("pause");
-    }
+static long bt_tx_send_raw(BtDevice *dev, uint8_t report_id, uint8_t *buf, size_t len) {
+    if (!dev || s_bt_fd < 0 || !dev->address || len < 8) return -1;
 
     buf[0] = report_id;
     buf[1] = (dev->rumble_seq & 0x0F) << 4;
@@ -2052,22 +2245,441 @@ long bt_driver_send_audio_report(uint64_t mac, uint8_t report_id, uint8_t *buf, 
         void    *buffer;
         uint64_t size;
         uint64_t report_id;
-    } req = { mac, buf, (uint64_t)len, (uint64_t)report_id };
+    } req = { dev->address, buf, (uint64_t)len, (uint64_t)report_id };
 
     long rc = daemon_syscall(SYS_IOCTL, s_bt_fd, 0x80206232UL, (long)&req);
     if (rc == 0) {
         dev->rumble_seq = (dev->rumble_seq + 1) & 0x0F;
     }
-    __sync_lock_release(&dev->out_lock);
     return rc;
+}
+
+static long bt_tx_send_state_0x31(BtDevice *dev, const BtOutState *st,
+                                  bool is_init_packet, uint32_t dirty_mask,
+                                  bool clear_all, int max_busy_tries) {
+    uint8_t out[78];
+    memset(out, 0, sizeof(out));
+    out[2] = 0x10;
+    pack_dualsense_state(dev, st, is_init_packet, dirty_mask, clear_all, &out[3]);
+
+    long rc = -1;
+    for (int tries = 0; tries < max_busy_tries; ++tries) {
+        rc = bt_tx_send_raw(dev, 0x31, out, sizeof(out));
+        if (rc == 0 || (uint32_t)rc != 0x802F3707U) break;
+        daemon_sys_usleep(1000);
+    }
+
+    if (rc == 0) {
+        dev->initialized_output = true;
+        if (!is_init_packet) dev->applied_initial_leds = true;
+        dev->output_errors = 0;
+    } else if ((uint32_t)rc != 0x802F3707U) {
+        if (++dev->output_errors >= 3) {
+            dev->output_unsupported = true;
+            daemon_log(LOG_LEVEL_WARN, "DualSense BT (0x%llX): disabling output reports after error 0x%lX",
+                       (unsigned long long)dev->address, rc);
+        }
+    }
+    return rc;
+}
+
+typedef struct {
+    uint32_t busy_retries;
+    uint32_t drops;
+    uint32_t state_embedded;
+    uint32_t rmb_tx;
+    uint32_t send_max_us;
+    uint32_t gap_max_us;
+    long     last_err;
+} BtTxAudioStats;
+
+typedef struct {
+    volatile bool ready;
+    char          tag[16];
+    BtAudioStats  as;
+    BtTxAudioStats txs;
+    uint32_t      rmb_in;
+    uint32_t      rmb_ovw;
+} BtPendingAudioLog;
+
+static BtPendingAudioLog s_pending_log;
+
+static void bt_flush_pending_audio_log(void) {
+    if (!s_pending_log.ready) return;
+    __sync_synchronize();
+    BtPendingAudioLog p = s_pending_log;
+    __sync_synchronize();
+    s_pending_log.ready = false;
+
+    uint32_t fmin = (p.as.fifo_min == 0xFFFFFFFFU) ? 0 : p.as.fifo_min;
+    daemon_log(LOG_LEVEL_INFO,
+               "bt_audio [%s]: pkts=%u underrun=%u trim=%u busy=%u drop=%u(err=0x%lX) state90=%u rmb=%u/%u(ovw=%u) fifo=%u..%u send_max=%uus gap_max=%u.%ums",
+               p.tag, p.as.pkts, p.as.underruns, p.as.trims,
+               p.txs.busy_retries, p.txs.drops, p.txs.last_err, p.txs.state_embedded,
+               p.txs.rmb_tx, p.rmb_in, p.rmb_ovw,
+               fmin, p.as.fifo_max, p.txs.send_max_us,
+               p.txs.gap_max_us / 1000U, (p.txs.gap_max_us % 1000U) / 100U);
+}
+
+static void bt_tx_publish_audio_stats(const char *tag, BtDevice *sdev, BtTxAudioStats *txs, bool direct_log) {
+    BtAudioStats as;
+    bt_audio_take_stats(&as);
+
+    uint32_t cur_in  = sdev ? sdev->rmb_in : 0;
+    uint32_t cur_ovw = sdev ? sdev->rmb_ovw : 0;
+    uint32_t d_in    = sdev ? (cur_in - sdev->tx_last_rmb_in) : 0;
+    uint32_t d_ovw   = sdev ? (cur_ovw - sdev->tx_last_rmb_ovw) : 0;
+    if (sdev) {
+        sdev->tx_last_rmb_in  = cur_in;
+        sdev->tx_last_rmb_ovw = cur_ovw;
+    }
+
+    if (as.pkts == 0 && txs->drops == 0) {
+        memset(txs, 0, sizeof(*txs));
+        return;
+    }
+
+    if (direct_log) {
+        uint32_t fmin = (as.fifo_min == 0xFFFFFFFFU) ? 0 : as.fifo_min;
+        daemon_log(LOG_LEVEL_INFO,
+                   "bt_audio [%s]: pkts=%u underrun=%u trim=%u busy=%u drop=%u(err=0x%lX) state90=%u rmb=%u/%u(ovw=%u) fifo=%u..%u send_max=%uus gap_max=%u.%ums",
+                   tag, as.pkts, as.underruns, as.trims,
+                   txs->busy_retries, txs->drops, txs->last_err, txs->state_embedded,
+                   txs->rmb_tx, d_in, d_ovw,
+                   fmin, as.fifo_max, txs->send_max_us,
+                   txs->gap_max_us / 1000U, (txs->gap_max_us % 1000U) / 100U);
+    } else if (!s_pending_log.ready) {
+        // Only log periodic 30s lines when an anomaly occurred (final summary always logs on unplug)
+        bool anomaly = (as.underruns > 0 || as.trims > 0 || txs->drops > 0 ||
+                        d_ovw > 0 || txs->gap_max_us >= 45000U);
+        if (anomaly) {
+            size_t i = 0;
+            for (; tag[i] && i < sizeof(s_pending_log.tag) - 1; ++i) s_pending_log.tag[i] = tag[i];
+            s_pending_log.tag[i]  = '\0';
+            s_pending_log.as      = as;
+            s_pending_log.txs     = *txs;
+            s_pending_log.rmb_in  = d_in;
+            s_pending_log.rmb_ovw = d_ovw;
+            __sync_synchronize();
+            s_pending_log.ready = true;
+        }
+    }
+    memset(txs, 0, sizeof(*txs));
+}
+
+static void *bt_tx_thread_main(void *arg) {
+    (void)arg;
+    daemon_log(LOG_LEVEL_INFO, "bt_driver: unified TX thread started");
+
+    static uint8_t s_pkt[547];
+    static uint8_t s_opus0[200];
+    static uint8_t s_opus1[200];
+
+    int            stream_idx    = -1;
+    uint64_t       stream_mac    = 0;
+    uint32_t       seen_agen     = 0;
+    uint8_t        audio_pkt_ctr = 0;
+    bool           prefilled     = false;
+    uint64_t       next_ns       = 0;
+    uint64_t       last_send_ns  = 0;
+    uint64_t       stats_next_ns = 0;
+    BtTxAudioStats txs;
+    memset(&txs, 0, sizeof(txs));
+
+    while (s_tx_running) {
+        uint64_t now_us = daemon_sys_time_us();
+
+        // 1. Service non-streaming devices (init, state updates, disconnect flush) and audio stop transitions
+        if (stream_idx >= 0) {
+            BtDevice *sdev = &s_devices[stream_idx];
+            bool still_valid = sdev->connected && sdev->want_audio &&
+                               sdev->address == stream_mac &&
+                               sdev->audio_gen == seen_agen &&
+                               !sdev->tx_flush_off;
+            if (!still_valid) {
+                bt_tx_publish_audio_stats("final", sdev, &txs, true);
+                bt_audio_stop();
+                if (sdev->connected && sdev->address == stream_mac &&
+                    sdev->capacity_patched && !sdev->output_unsupported) {
+                    sdev->tx_in_use = true;
+                    __sync_synchronize();
+                    BtOutState snap;
+                    bt_out_snapshot(sdev, &snap);
+                    snap.hp_audio_en = false;
+                    uint32_t stop_mask = sdev->tx_flush_off ? (DS_DIRTY_ALL_BASE | DS_DIRTY_AUDIO)
+                                                            : (DS_DIRTY_AUDIO | DS_DIRTY_INIT_CFG);
+                    bt_tx_send_state_0x31(sdev, &snap, false, stop_mask, sdev->tx_flush_off, 25);
+                    if (!sdev->tx_flush_off) {
+                        bt_set_audio_link_mode_internal(sdev, false);
+                    }
+                    __sync_fetch_and_and(&sdev->pending_dirty, ~stop_mask);
+                    sdev->tx_in_use = false;
+                }
+                stream_idx = -1;
+                stream_mac = 0;
+                prefilled  = false;
+            }
+        }
+
+        bool need_init_timer = false;
+        for (int i = 0; i < BT_MAX_DEVICES; ++i) {
+            BtDevice *dev = &s_devices[i];
+            if (!dev->address) continue;
+
+            if (dev->tx_flush_off) {
+                dev->tx_in_use = true;
+                __sync_synchronize();
+                if (dev->connected && dev->capacity_patched && !dev->output_unsupported) {
+                    BtOutState snap;
+                    bt_out_snapshot(dev, &snap);
+                    snap.hp_audio_en = false;
+                    bt_tx_send_state_0x31(dev, &snap, false, DS_DIRTY_ALL_BASE | DS_DIRTY_AUDIO, true, 15);
+                    dev->pending_dirty = 0;
+                }
+                dev->tx_flush_off = false;
+                dev->tx_in_use = false;
+                continue;
+            }
+
+            if (!dev->connected || !dev->capacity_patched || dev->output_unsupported) continue;
+
+            // Start streaming if this device requested audio and no stream is active
+            if (stream_idx < 0 && dev->want_audio && dev->applied_initial_leds) {
+                dev->tx_in_use = true;
+                __sync_synchronize();
+                uint32_t dmask = __sync_fetch_and_or(&dev->pending_dirty, 0) | DS_DIRTY_AUDIO | DS_DIRTY_INIT_CFG;
+                BtOutState snap;
+                bt_out_snapshot(dev, &snap);
+                bt_set_audio_link_mode_internal(dev, true);
+                if (bt_tx_send_state_0x31(dev, &snap, false, dmask, false, 25) == 0) {
+                    __sync_fetch_and_and(&dev->pending_dirty, ~dmask);
+                }
+                bt_audio_flush();
+                dev->tx_last_rmb_in        = dev->rmb_in;
+                dev->tx_last_rmb_ovw       = dev->rmb_ovw;
+                dev->tx_last_sent_lg       = snap.large;
+                dev->tx_last_sent_sm       = snap.small;
+                dev->out_unsent_nz_rumble  = false;
+                dev->pulse_lg              = 0;
+                dev->pulse_sm              = 0;
+                stream_idx    = i;
+                stream_mac    = dev->address;
+                seen_agen     = dev->audio_gen;
+                audio_pkt_ctr = 0;
+                prefilled     = false;
+                last_send_ns  = 0;
+                memset(&txs, 0, sizeof(txs));
+                daemon_log(LOG_LEVEL_INFO, "bt_driver: unified 0x39 audio+state active on 0x%llX (vol=%u)",
+                           (unsigned long long)stream_mac, (unsigned)snap.hp_vol);
+                dev->tx_in_use = false;
+                continue;
+            }
+
+            // Streaming device gets its state updates embedded inside 0x39 below
+            if (i == stream_idx) continue;
+
+            // Non-streaming device: handle 2-step init and dirty per-field updates via 0x31
+            bool in_init = (!dev->initialized_output || !dev->applied_initial_leds);
+            bool init_ready = in_init && (now_us - dev->tx_last_init_us >= 20000ULL);
+            uint32_t dmask = __sync_fetch_and_or(&dev->pending_dirty, 0);
+            if (in_init && !init_ready) need_init_timer = true;
+
+            if (init_ready || (!in_init && dmask != 0)) {
+                dev->tx_in_use = true;
+                __sync_synchronize();
+                BtOutState snap;
+                bt_out_snapshot(dev, &snap);
+                bool is_init = !dev->initialized_output;
+                uint32_t send_mask = (!is_init && !dev->applied_initial_leds)
+                                     ? (dmask | DS_DIRTY_ALL_BASE) : dmask;
+                if (bt_tx_send_state_0x31(dev, &snap, is_init, send_mask, false, 3) == 0) {
+                    if (!is_init && send_mask) {
+                        __sync_fetch_and_and(&dev->pending_dirty, ~send_mask);
+                    }
+                }
+                dev->tx_last_init_us = now_us;
+                if (!dev->applied_initial_leds) need_init_timer = true;
+                dev->tx_in_use = false;
+            }
+        }
+
+        // 2. If no audio stream is active, sleep event-driven on condvar (0 wakeups/sec when idle)
+        if (stream_idx < 0) {
+            if (s_tx_sync_ok) {
+                daemon_kernel_mutex_lock(&s_tx_mtx);
+                if (!s_tx_signaled && s_tx_running) {
+                    if (need_init_timer) {
+                        daemon_kernel_cond_timedwait(&s_tx_cond, &s_tx_mtx, 20000);
+                    } else {
+                        daemon_kernel_cond_wait(&s_tx_cond, &s_tx_mtx);
+                    }
+                }
+                s_tx_signaled = false;
+                daemon_kernel_mutex_unlock(&s_tx_mtx);
+            } else {
+                daemon_sys_usleep(4000);
+            }
+            continue;
+        }
+
+        // 3. Wait for PCM prefill cushion (~42.7 ms) before first 0x39 packet
+        if (!prefilled) {
+            if (!bt_audio_prefill_ready()) {
+                daemon_sys_usleep(2000);
+                continue;
+            }
+            prefilled     = true;
+            next_ns       = daemon_sys_time_ns();
+            stats_next_ns = next_ns + 30000000000ULL;
+        }
+
+        // Sleep cleanly to next 21.333 ms boundary
+        uint64_t now_ns = daemon_sys_time_ns();
+        if (now_ns < next_ns) {
+            daemon_sys_nanosleep(next_ns - now_ns);
+        }
+        if (!s_tx_running) break;
+
+        BtDevice *sdev = &s_devices[stream_idx];
+        if (!sdev->connected || !sdev->want_audio || sdev->address != stream_mac ||
+            sdev->audio_gen != seen_agen || sdev->tx_flush_off) {
+            continue;
+        }
+
+        uint64_t step_ns = bt_audio_produce_pair(s_opus0, s_opus1);
+
+        // Snapshot dirty fields and embed native 0x90 block inside 0x39 ONLY when something changed
+        BtOutState snap;
+        uint32_t dmask = __sync_fetch_and_or(&sdev->pending_dirty, 0);
+        bool sent_held_pulse = false;
+        if (dmask != 0) {
+            bt_out_snapshot(sdev, &snap);
+            if ((dmask & DS_DIRTY_RUMBLE) && snap.large == 0 && snap.small == 0 &&
+                (sdev->pulse_lg != 0 || sdev->pulse_sm != 0)) {
+                snap.large = sdev->pulse_lg;
+                snap.small = sdev->pulse_sm;
+                sent_held_pulse = true;
+            }
+        }
+
+        memset(s_pkt, 0, sizeof(s_pkt));
+        s_pkt[2] = 0x91; // audio control header sub-packet
+        s_pkt[3] = 6;
+        s_pkt[4] = 0x7E; // bit 0 MUST be 0 (mic duplex off -> keeps 78B 0x31 inputs)
+        s_pkt[5] = 64;
+        s_pkt[6] = 64;
+        s_pkt[7] = 64;
+        s_pkt[8] = 64;
+        s_pkt[9] = audio_pkt_ctr;
+
+        size_t off = 10;
+        if (dmask != 0) {
+            s_pkt[off++] = 0x90; // SetStateData sub-packet (0x10 | 0x80)
+            s_pkt[off++] = 63;   // 0x3F bytes (only dirty valid_flag0/1/2 bits asserted)
+            pack_dualsense_state(sdev, &snap, false, dmask, false, &s_pkt[off]);
+            off += 63;
+        }
+
+        s_pkt[off++] = 0xD6; // 3.5mm headphone jack sub-packet (2 x 200B Opus frames)
+        s_pkt[off++] = 200;
+        memcpy(&s_pkt[off],       s_opus0, 200);
+        memcpy(&s_pkt[off + 200], s_opus1, 200);
+
+        sdev->tx_in_use = true;
+        __sync_synchronize();
+        uint64_t send_start_ns = daemon_sys_time_ns();
+        long send_rc = -1;
+        for (int tries = 0; tries < 30; ++tries) {
+            send_rc = bt_tx_send_raw(sdev, 0x39, s_pkt, sizeof(s_pkt));
+            if (send_rc == 0) {
+                audio_pkt_ctr = (uint8_t)(audio_pkt_ctr + 2);
+                if (dmask != 0) {
+                    uint32_t clear_mask = sent_held_pulse ? (dmask & ~DS_DIRTY_RUMBLE) : dmask;
+                    if (clear_mask) __sync_fetch_and_and(&sdev->pending_dirty, ~clear_mask);
+                    if (sent_held_pulse) {
+                        sdev->pulse_lg = 0;
+                        sdev->pulse_sm = 0;
+                    }
+                    if (dmask & DS_DIRTY_RUMBLE) {
+                        if (snap.large != sdev->tx_last_sent_lg || snap.small != sdev->tx_last_sent_sm) {
+                            sdev->tx_last_sent_lg = snap.large;
+                            sdev->tx_last_sent_sm = snap.small;
+                            txs.rmb_tx++;
+                        }
+                        sdev->out_unsent_nz_rumble = false;
+                    }
+                    txs.state_embedded++;
+                }
+                break;
+            }
+            if ((uint32_t)send_rc == 0x802F3707U) {
+                txs.busy_retries++;
+                daemon_sys_usleep(500);
+            } else {
+                break;
+            }
+        }
+        uint64_t send_end_ns = daemon_sys_time_ns();
+        sdev->tx_in_use = false;
+
+        if (send_rc != 0) {
+            txs.drops++;
+            txs.last_err = send_rc;
+        }
+
+        uint32_t send_us = (uint32_t)((send_end_ns - send_start_ns) / 1000ULL);
+        if (send_us > txs.send_max_us) txs.send_max_us = send_us;
+        if (last_send_ns != 0) {
+            uint32_t gap_us = (uint32_t)((send_end_ns - last_send_ns) / 1000ULL);
+            if (gap_us > txs.gap_max_us) txs.gap_max_us = gap_us;
+        }
+        last_send_ns = send_end_ns;
+
+        if (send_end_ns >= stats_next_ns) {
+            bt_tx_publish_audio_stats("30s", sdev, &txs, false);
+            stats_next_ns = send_end_ns + 30000000000ULL;
+        }
+
+        // Anti-burst pacing: keep exact cadence normally, never burst < 8 ms after a slow send
+        next_ns += step_ns;
+        uint64_t min_next_ns = send_end_ns + 8000000ULL;
+        if (next_ns < min_next_ns) {
+            next_ns = min_next_ns;
+        }
+    }
+
+    if (stream_idx >= 0) {
+        bt_tx_publish_audio_stats("shutdown", &s_devices[stream_idx], &txs, true);
+        bt_audio_stop();
+        BtDevice *sdev = &s_devices[stream_idx];
+        if (sdev->connected && sdev->address == stream_mac &&
+            sdev->capacity_patched && !sdev->output_unsupported) {
+            BtOutState snap;
+            bt_out_snapshot(sdev, &snap);
+            snap.hp_audio_en = false;
+            bt_tx_send_state_0x31(sdev, &snap, false, DS_DIRTY_ALL_BASE | DS_DIRTY_AUDIO, true, 15);
+            bt_set_audio_link_mode_internal(sdev, false);
+        }
+    }
+    daemon_log(LOG_LEVEL_INFO, "bt_driver: unified TX thread stopped");
+    return NULL;
 }
 
 void bt_driver_send_rumble_slot(int vpad_slot, uint8_t large, uint8_t small, const uint8_t color[3], uint8_t led_brightness) {
     if (vpad_slot < 0) return;
-
     for (int i = 0; i < BT_MAX_DEVICES; ++i) {
         if (s_devices[i].connected && s_devices[i].vpad_slot == vpad_slot) {
-            bt_send_rumble_dev(&s_devices[i], large, small, color, led_brightness);
+            bt_out_update_rumble_led(&s_devices[i], large, small, color, led_brightness);
+            return;
+        }
+    }
+}
+
+void bt_driver_set_hp_volume_slot(int vpad_slot, uint8_t raw_ps4_vol) {
+    if (vpad_slot < 0) return;
+    for (int i = 0; i < BT_MAX_DEVICES; ++i) {
+        if (s_devices[i].connected && s_devices[i].vpad_slot == vpad_slot) {
+            bt_out_update_audio_cfg(&s_devices[i], false, false, true, raw_ps4_vol);
             return;
         }
     }
@@ -2075,7 +2687,6 @@ void bt_driver_send_rumble_slot(int vpad_slot, uint8_t large, uint8_t small, con
 
 void bt_driver_disconnect_slot(int vpad_slot, const char *reason) {
     if (vpad_slot < 0) return;
-
     for (int i = 0; i < BT_MAX_DEVICES; ++i) {
         if (s_devices[i].connected && s_devices[i].vpad_slot == vpad_slot) {
             bt_disconnect_device(&s_devices[i], reason);
