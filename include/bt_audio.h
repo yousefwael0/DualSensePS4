@@ -14,6 +14,8 @@ typedef struct {
     uint32_t trims;
     uint32_t fifo_min;
     uint32_t fifo_max;
+    uint32_t clips;
+    uint16_t in_peak;
 } BtAudioStats;
 
 int      bt_audio_init(void);

@@ -32,10 +32,10 @@
 #define BT_AUDIO_MAGIC_PTR   0x1122334455667788ULL
 
 #define DS_AUDIO_PAIR_FRAMES 1024U     // 2 * 512 input frames = 21.333 ms @ 48 kHz
-#define DS_AUDIO_PREFILL_FRM 2048U     // 42.7 ms startup fill (~21 ms cushion after first pop)
+#define DS_AUDIO_PREFILL_FRM 1536U     // 32.0 ms startup fill (~10.7 ms cushion after first pop)
 #define DS_AUDIO_MAX_FIFO    (BT_AUDIO_RING_SLOTS * BT_AUDIO_CHUNK_FRMS) // 6144 frames (128 ms)
 #define DS_AUDIO_TRIM_HIGH   3840U     // 80 ms emergency trim threshold
-#define DS_AUDIO_TRIM_TARGET 1536U     // 32 ms target after emergency trim
+#define DS_AUDIO_TRIM_TARGET 640U      // 13.3 ms target after emergency trim
 #define DS_AUDIO_FADE_FRAMES 64U       // 1.33 ms ramp to avoid waveform cliffs
 
 #define RING0_FN __attribute__((target("general-regs-only")))
@@ -480,9 +480,9 @@ static void celt_configure(void) {
     celt_encoder_ctl(s_celt_enc, OPUS_SET_LSB_DEPTH(16));
 }
 
-static inline int16_t clamp_i16(int32_t v) {
-    if (v > 32767) return 32767;
-    if (v < -32768) return -32768;
+static inline int16_t clamp_i16_counted(int32_t v, uint32_t *clips) {
+    if (v > 32767)  { (*clips)++; return 32767; }
+    if (v < -32768) { (*clips)++; return -32768; }
     return (int16_t)v;
 }
 
@@ -501,6 +501,16 @@ static void resample_512_to_480_cubic(const int16_t *in_512, int16_t *out_480) {
     memcpy(s_pad + 4, in_512, 512 * 2 * sizeof(int16_t));
     memcpy(s_resamp_hist, in_512 + 510 * 2, sizeof(s_resamp_hist));
 
+    uint32_t peak = s_stats.in_peak;
+    for (int i = 0; i < 512 * 2; ++i) {
+        int32_t v = in_512[i];
+        uint32_t av = (uint32_t)(v < 0 ? -v : v);
+        if (av > peak) peak = av;
+    }
+    if (peak > 32767U) peak = 32767U;
+    s_stats.in_peak = (uint16_t)peak;
+
+    uint32_t clips = 0;
     int idx = 1;
     int rem = 0;
     for (int i = 0; i < 480; ++i) {
@@ -515,8 +525,8 @@ static void resample_512_to_480_cubic(const int16_t *in_512, int16_t *out_480) {
         int32_t r = (int32_t)p0[1] * w[0] + (int32_t)p1[1] * w[1] +
                     (int32_t)p2[1] * w[2] + (int32_t)p3[1] * w[3];
 
-        out_480[i * 2 + 0] = clamp_i16((l + 8192) >> 14);
-        out_480[i * 2 + 1] = clamp_i16((r + 8192) >> 14);
+        out_480[i * 2 + 0] = clamp_i16_counted((l + 8192) >> 14, &clips);
+        out_480[i * 2 + 1] = clamp_i16_counted((r + 8192) >> 14, &clips);
 
         idx += 1;
         rem += 1;
@@ -525,6 +535,7 @@ static void resample_512_to_480_cubic(const int16_t *in_512, int16_t *out_480) {
             idx += 1;
         }
     }
+    s_stats.clips += clips;
 }
 
 static void encode_opus_frame_200(const int16_t *pcm_512, uint8_t *out_200) {
@@ -836,19 +847,20 @@ uint64_t bt_audio_produce_pair(uint8_t out_frame0[200], uint8_t out_frame1[200])
     encode_opus_frame_200(&s_pair_pcm[0],       out_frame0);
     encode_opus_frame_200(&s_pair_pcm[512 * 2], out_frame1);
 
-    // Gentle closed-loop pacing: target ~30 ms cushion (1440 frames) with +-50 us cap
+    // Gentle closed-loop pacing: target ~13 ms PS4 cushion (480..768 frames) with +-50 us cap
+    // Keeping PS4-side cushion tight saves ~15 ms latency so the DualSense 0x91 buffer absorbs BT jitter.
     uint64_t step_ns = 21333333ULL;
     if (++s_frac_acc >= 3) {
         s_frac_acc = 0;
         step_ns += 1ULL;
     }
-    if (post_fifo > 1728U) {
-        int32_t excess = (int32_t)(post_fifo - 1728U);
+    if (post_fifo > 768U) {
+        int32_t excess = (int32_t)(post_fifo - 768U);
         int32_t nudge  = (excess * 50000) / 768;
         if (nudge > 50000) nudge = 50000;
         step_ns -= (uint64_t)nudge;
-    } else if (post_fifo < 1152U) {
-        int32_t deficit = (int32_t)(1152U - post_fifo);
+    } else if (post_fifo < 480U) {
+        int32_t deficit = (int32_t)(480U - post_fifo);
         int32_t nudge   = (deficit * 50000) / 768;
         if (nudge > 50000) nudge = 50000;
         step_ns += (uint64_t)nudge;

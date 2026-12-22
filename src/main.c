@@ -10,7 +10,7 @@
 #include <stdbool.h>
 #include <stdint.h>
 
-#define DUALSENSEPS4_VERSION "1.2.1"
+#define DUALSENSEPS4_VERSION "1.2.2"
 
 static volatile bool g_running = true;
 

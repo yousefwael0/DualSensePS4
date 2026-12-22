@@ -241,15 +241,23 @@ static void bt_out_update_rumble_led(BtDevice *dev, uint8_t large, uint8_t small
 
 static void bt_out_update_audio_cfg(BtDevice *dev, bool set_en, bool hp_audio_en,
                                     bool set_vol, uint8_t hp_vol) {
+    uint8_t clamped_vol = (hp_vol <= 0x7F) ? hp_vol : 0x7F;
+    bool log_vol = (set_vol && dev->out.hp_vol != clamped_vol);
+
     dev->state_seq++;
     __asm__ volatile("" ::: "memory");
     if (set_en)  dev->out.hp_audio_en = hp_audio_en;
-    if (set_vol) dev->out.hp_vol = (hp_vol <= 0x7F) ? hp_vol : 0x7F;
+    if (set_vol) dev->out.hp_vol = clamped_vol;
     __asm__ volatile("" ::: "memory");
     dev->state_seq++;
 
     __sync_fetch_and_or(&dev->pending_dirty, DS_DIRTY_AUDIO | DS_DIRTY_INIT_CFG);
     bt_tx_wake();
+
+    if (log_vol) {
+        daemon_log(LOG_LEVEL_INFO, "DualSense BT (0x%llX): headphone volume -> %u/127",
+                   (unsigned long long)dev->address, (unsigned)clamped_vol);
+    }
 }
 
 void bt_driver_refresh_ps4_idle_setting(void) {
@@ -315,14 +323,14 @@ static void bt_wait_tx_idle(BtDevice *dev, bool wait_flush) {
     }
 }
 
-static void bt_dev_release(BtDevice *dev) {
+static void bt_dev_release(BtDevice *dev, bool restore_capacity) {
     if (!dev) return;
     dev->want_audio = false;
     dev->connected = false;
     __sync_synchronize();
     bt_wait_tx_idle(dev, false);
 
-    if (dev->capacity_patched && dev->original_capacity != 0) {
+    if (restore_capacity && dev->capacity_patched && dev->original_capacity != 0) {
         apply_controller_capacity(dev, 1);
     }
     if (dev->vpad_slot >= 0) {
@@ -354,7 +362,7 @@ static void bt_disconnect_device(BtDevice *dev, const char *reason) {
                    (unsigned long long)mac_arg, drc);
     }
 
-    bt_dev_release(dev);
+    bt_dev_release(dev, false);
     dev->address = addr;
     dev->disconnect_until = daemon_sys_time_us() + BT_RECONNECT_COOLDOWN_US;
 
@@ -889,27 +897,53 @@ static int apply_kernel_allowlist_patch(int restore, uint32_t fw_version) {
 // If capacity cannot be patched on unmapped firmwares, the controller remains safely
 // in 10-byte 0x01 report mode where it operates cleanly without exceeding 22 bytes.
 
+typedef struct {
+    bool     resolved;
+    uint64_t kbase;
+    uint64_t g_bt_ctx_ptr;  // address of global SceBtDriver context pointer (&g_bt_ctx)
+    uint64_t lock_fn;       // bt_sdio_lock
+    uint64_t unlock_fn;     // bt_sdio_unlock
+    uint64_t cmd_fn;        // SceBtDriver HCI command sender
+    uint64_t fmt22_str;     // "22\0" format string in .rodata
+    uint32_t ctx_votes;     // number of independent SceBtDriver anchors matching g_bt_ctx_ptr
+} BtKernelSyms;
+
+static BtKernelSyms s_bt_syms;
+
+struct BtResolveRequest {
+    BtKernelSyms syms;
+    uint32_t     runner_up;
+    int          rc;
+};
+
+struct BtResolveArgs {
+    void*                    function;
+    struct BtResolveRequest* request;
+};
+
 struct CapacityRequest {
-    uint64_t address;
-    uint32_t restore;
-    uint32_t original;
-    uint32_t lock_off;
-    uint32_t unlock_off;
+    BtKernelSyms syms;
+    uint64_t     address;
+    uint32_t     restore;
+    uint32_t     original;
+    uint32_t     lock_off;
+    uint32_t     unlock_off;
 };
 
 struct BtTuneRequest {
-    uint64_t address;
-    uint32_t enable_audio;
-    uint32_t out_conn_state;
-    uint32_t out_conn_policy_before;
-    uint32_t out_conn_policy_after;
-    uint16_t out_handle;
-    uint16_t out_l2cap_cid;
-    uint32_t out_l2cap_mtu;
-    int      out_pkt_rc;
-    int      out_lps_rc;
-    int      out_sniff_rc;
-    int      out_stage;
+    BtKernelSyms syms;
+    uint64_t     address;
+    uint32_t     enable_audio;
+    uint32_t     out_conn_state;
+    uint32_t     out_conn_policy_before;
+    uint32_t     out_conn_policy_after;
+    uint16_t     out_handle;
+    uint16_t     out_l2cap_cid;
+    uint32_t     out_l2cap_mtu;
+    int          out_pkt_rc;
+    int          out_lps_rc;
+    int          out_sniff_rc;
+    int          out_stage;
 };
 
 struct BtTuneArgs {
@@ -922,42 +956,31 @@ struct CapacityArgs {
     struct CapacityRequest* request;
 };
 
-// Helpers: locate SceBtDriver's bt_sdio_lock/unlock, HCI cmd_fn, `"22"` format string, and link entry
-RING0_FN static uint64_t bt_find_ro_str(uint64_t base, const char* needle) {
+// Helpers: locate SceBtDriver's g_bt_ctx, bt_sdio_lock/unlock, HCI cmd_fn, `"22"` format string, and link entry
+RING0_FN static uint64_t bt_find_ro_str(uint64_t ro_lo, uint64_t ro_hi, const char* needle) {
+    if (!ro_lo || ro_hi <= ro_lo) return 0;
     uint64_t nlen = 0;
     while (needle[nlen]) nlen++;
     nlen++; // include NUL
 
-    uint64_t phoff = *(const volatile uint64_t*)(base + 0x20);
-    uint16_t phent = *(const volatile uint16_t*)(base + 0x36);
-    uint16_t phnum = *(const volatile uint16_t*)(base + 0x38);
-    if (phoff != 0x40 || phent != 0x38 || phnum == 0 || phnum > 32) return 0;
-
-    for (uint16_t i = 0; i < phnum; ++i) {
-        uint64_t ph = base + phoff + (uint64_t)i * phent;
-        uint32_t ptype  = *(const volatile uint32_t*)(ph);
-        uint32_t pflags = *(const volatile uint32_t*)(ph + 4);
-        uint64_t pva    = *(const volatile uint64_t*)(ph + 16);
-        uint64_t pfsz   = *(const volatile uint64_t*)(ph + 32);
-        if (ptype != 1U || (pflags & 2U) || pva < base || pfsz < nlen || pfsz > 0x4000000ULL) continue;
-        const volatile uint8_t* p = (const volatile uint8_t*)pva;
-        for (uint64_t k = 0; k + nlen <= pfsz; ++k) {
-            if (p[k] != (uint8_t)needle[0]) continue;
-            bool eq = true;
-            for (uint64_t j = 1; j < nlen; ++j) {
-                if (p[k + j] != (uint8_t)needle[j]) { eq = false; break; }
-            }
-            if (eq) return pva + k;
+    uint64_t len = ro_hi - ro_lo;
+    if (len < nlen) return 0;
+    const volatile uint8_t* p = (const volatile uint8_t*)ro_lo;
+    for (uint64_t k = 0; k + nlen <= len; ++k) {
+        if (p[k] != (uint8_t)needle[0]) continue;
+        bool eq = true;
+        for (uint64_t j = 1; j < nlen; ++j) {
+            if (p[k + j] != (uint8_t)needle[j]) { eq = false; break; }
         }
+        if (eq) return ro_lo + k;
     }
     return 0;
 }
 
-RING0_FN static uint64_t bt_find_lock_wrapper(uint64_t base, const char* name) {
-    uint64_t str = bt_find_ro_str(base, name);
+RING0_FN static uint64_t bt_find_lock_wrapper(uint64_t bt_lo, uint64_t bt_hi,
+                                              uint64_t ro_lo, uint64_t ro_hi, const char* name) {
+    uint64_t str = bt_find_ro_str(ro_lo, ro_hi, name);
     if (!str) return 0;
-    const uint64_t bt_lo = base + 0x590000ULL;
-    const uint64_t bt_hi = base + 0x5E0000ULL;
     uint64_t ref = 0;
     for (uint64_t a = bt_lo + 1; a + 6 <= bt_hi; ++a) {
         const volatile uint8_t* p = (const volatile uint8_t*)a;
@@ -992,10 +1015,8 @@ RING0_FN static uint64_t bt_find_lock_wrapper(uint64_t base, const char* name) {
     return 0;
 }
 
-RING0_FN static int find_bt_cmd_fn(uint64_t base, uint64_t* out_cmd, uint64_t* out_fmt22) {
-    const uint64_t bt_lo = base + 0x590000ULL;
-    const uint64_t bt_hi = base + 0x5E0000ULL;
-
+RING0_FN static int find_bt_cmd_fn(uint64_t bt_lo, uint64_t bt_hi,
+                                   uint64_t* out_cmd, uint64_t* out_fmt22, uint64_t* out_chit) {
     // 1. Find `mov $0x802f0b02, %r13d` (41 bd 02 0b 2f 80) inside cmd_fn
     uint64_t err_hit = 0;
     for (uint64_t a = bt_lo; a + 6 <= bt_hi; ++a) {
@@ -1049,33 +1070,148 @@ RING0_FN static int find_bt_cmd_fn(uint64_t base, uint64_t* out_cmd, uint64_t* o
 
     *out_cmd = cmd_fn;
     *out_fmt22 = fmt;
+    if (out_chit) *out_chit = c_hit;
     return 0;
 }
 
-RING0_FN static uint8_t* bt_find_link_entry(uint64_t base, uint64_t mac, uint8_t** out_ctx) {
-    // Primary verified offset (FW 12.50..13.52), then nearby fallback scan [0x2612000..0x2613000]
-    for (uint32_t pass = 0; pass < 2; ++pass) {
-        uint32_t start = (pass == 0) ? 0x2612550U : 0x2612000U;
-        uint32_t end   = (pass == 0) ? 0x2612550U : 0x2613000U;
-        for (uint32_t cand = start; cand <= end; cand += 8) {
-            if (pass == 1 && cand == 0x2612550U) continue;
-            uint8_t* ctx = *(void* const volatile*)(base + cand);
-            if (!ctx || ((uint64_t)ctx >> 48) != 0xFFFFU) continue;
+RING0_FN static uint64_t bt_find_ctx_ptr(uint64_t s_lo, uint64_t s_hi,
+                                         uint64_t rw_lo, uint64_t rw_hi,
+                                         uint32_t* out_votes, uint32_t* out_runner_up) {
+    uint64_t cands[128];
+    uint32_t total[128];
+    uint32_t nc = 0;
+    for (int i = 0; i < 128; ++i) { cands[i] = 0; total[i] = 0; }
 
-            for (uint32_t offset = 0x42A8U; offset < 0x185A0U; offset += 0x1588U) {
-                uint8_t* link = ctx + offset;
-                if (*(const volatile uint64_t*)(link + 0x30) != mac) continue;
-                uint8_t* device = *(void* const volatile*)(link + 0x638);
-                if (!device || ((uint64_t)device >> 48) != 0xFFFFU ||
-                    *(const volatile uint16_t*)(device + 0x28) != 0x054CU ||
-                    (*(const volatile uint16_t*)(device + 0x2A) != 0x0CE6U &&
-                     *(const volatile uint16_t*)(device + 0x2A) != 0x0DF2U)) {
-                    break;
+    for (uint64_t a = s_lo; a + 7 <= s_hi; ++a) {
+        const volatile uint8_t* p = (const volatile uint8_t*)a;
+        if ((p[0] == 0x48 || p[0] == 0x4C) && (p[1] == 0x8B || p[1] == 0x8D) && (p[2] & 0xC7) == 0x05) {
+            int32_t disp = *(const volatile int32_t*)(a + 3);
+            uint64_t cand = (a + 7) + (uint64_t)(int64_t)disp;
+            if (cand >= rw_lo && cand + 8 <= rw_hi && (cand & 7ULL) == 0) {
+                uint64_t val = *(const volatile uint64_t*)cand;
+                // SceBtDriver allocates its ~100 KB context struct page-aligned on the kernel heap
+                if ((val >> 48) == 0xFFFFULL && (val & 0xFFFULL) == 0) {
+                    bool found = false;
+                    for (uint32_t j = 0; j < nc; ++j) {
+                        if (cands[j] == cand) { total[j]++; found = true; break; }
+                    }
+                    if (!found && nc < 128) {
+                        cands[nc] = cand;
+                        total[nc] = 1;
+                        nc++;
+                    }
                 }
-                if (out_ctx) *out_ctx = ctx;
-                return link;
             }
         }
+    }
+
+    uint64_t best = 0;
+    uint32_t best_votes = 0, second_votes = 0;
+    for (uint32_t j = 0; j < nc; ++j) {
+        if (total[j] > best_votes) {
+            second_votes = best_votes;
+            best_votes   = total[j];
+            best         = cands[j];
+        } else if (total[j] > second_votes) {
+            second_votes = total[j];
+        }
+    }
+    if (out_votes)     *out_votes     = best_votes;
+    if (out_runner_up) *out_runner_up = second_votes;
+    return best;
+}
+
+RING0_FN static int bt_resolve_kernel_syms_cb(void* thread, struct BtResolveArgs* args) {
+    (void)thread;
+    if (!args || !args->request) return 22;
+    struct BtResolveRequest* req = args->request;
+
+    uint32_t low, high;
+    __asm__ volatile("rdmsr" : "=a"(low), "=d"(high) : "c"(0xC0000082));
+    uint64_t base = (((uint64_t)high << 32) | low) - 0x1C0;
+    if ((base >> 48) != 0xFFFF || (base & 0x3FFF)) { req->rc = -1; return 0; }
+
+    uint64_t phoff = *(const volatile uint64_t*)(base + 0x20);
+    uint16_t phent = *(const volatile uint16_t*)(base + 0x36);
+    uint16_t phnum = *(const volatile uint16_t*)(base + 0x38);
+    if (phoff != 0x40 || phent != 0x38 || phnum == 0 || phnum > 32) { req->rc = -2; return 0; }
+
+    uint64_t rx_lo = 0, rx_hi = 0, ro_lo = 0, ro_hi = 0, rw_lo = 0, rw_hi = 0;
+    for (uint16_t i = 0; i < phnum; ++i) {
+        uint64_t ph     = base + phoff + (uint64_t)i * phent;
+        uint32_t ptype  = *(const volatile uint32_t*)(ph);
+        uint32_t pflags = *(const volatile uint32_t*)(ph + 4);
+        uint64_t pva    = *(const volatile uint64_t*)(ph + 16);
+        uint64_t pfsz   = *(const volatile uint64_t*)(ph + 32);
+        uint64_t pmsz   = *(const volatile uint64_t*)(ph + 40);
+        if (ptype != 1U || pva < base || pmsz > 0x10000000ULL) continue;
+        if ((pflags & 1U) && !rx_lo) { rx_lo = pva; rx_hi = pva + pfsz; }
+        if (!(pflags & 2U)) {
+            if (!ro_lo || pva < ro_lo) ro_lo = pva;
+            if (pva + pfsz > ro_hi) ro_hi = pva + pfsz;
+        }
+        if ((pflags & 2U)) {
+            if (!rw_lo || pva < rw_lo) rw_lo = pva;
+            if (pva + pmsz > rw_hi) rw_hi = pva + pmsz;
+        }
+    }
+    if (!rx_lo || !ro_lo || !rw_lo) { req->rc = -3; return 0; }
+
+    uint64_t bt_lo = base + 0x560000ULL;
+    uint64_t bt_hi = base + 0x620000ULL;
+    if (bt_lo < rx_lo) bt_lo = rx_lo;
+    if (bt_hi > rx_hi) bt_hi = rx_hi;
+    if (bt_hi <= bt_lo + 0x1000ULL) { req->rc = -4; return 0; }
+
+    uint64_t lock_fn   = bt_find_lock_wrapper(bt_lo, bt_hi, ro_lo, ro_hi, "bt_sdio_lock");
+    uint64_t unlock_fn = bt_find_lock_wrapper(bt_lo, bt_hi, ro_lo, ro_hi, "bt_sdio_unlock");
+    uint64_t cmd_fn = 0, fmt22 = 0, c_hit = 0;
+    find_bt_cmd_fn(bt_lo, bt_hi, &cmd_fn, &fmt22, &c_hit);
+
+    // Scope g_bt_ctx scan tightly to SceBtDriver's own code range anchored by lock_fn / c_hit
+    uint64_t s_lo = bt_lo, s_hi = bt_hi;
+    if (lock_fn) {
+        s_lo = lock_fn;
+        s_hi = (c_hit && c_hit > lock_fn) ? (c_hit + 0x10000ULL) : (lock_fn + 0x30000ULL);
+        if (s_hi > bt_hi) s_hi = bt_hi;
+    }
+
+    uint32_t ctx_votes = 0, runner_up = 0;
+    uint64_t ctx_ptr = bt_find_ctx_ptr(s_lo, s_hi, rw_lo, rw_hi, &ctx_votes, &runner_up);
+    if (ctx_votes < 16 || ctx_votes <= runner_up) {
+        ctx_ptr = 0;
+    }
+
+    req->syms.kbase        = base;
+    req->syms.g_bt_ctx_ptr = ctx_ptr;
+    req->syms.lock_fn      = lock_fn;
+    req->syms.unlock_fn    = unlock_fn;
+    req->syms.cmd_fn       = cmd_fn;
+    req->syms.fmt22_str    = fmt22;
+    req->syms.ctx_votes    = ctx_votes;
+    req->syms.resolved     = (ctx_ptr != 0);
+    req->runner_up         = runner_up;
+    req->rc = (ctx_ptr != 0) ? 0 : -5;
+    return 0;
+}
+
+RING0_FN static uint8_t* bt_find_link_entry(uint64_t g_bt_ctx_ptr, uint64_t mac, uint8_t** out_ctx) {
+    if (!g_bt_ctx_ptr || (g_bt_ctx_ptr >> 48) != 0xFFFFULL) return NULL;
+    uint8_t* ctx = *(void* const volatile*)g_bt_ctx_ptr;
+    if (!ctx || ((uint64_t)ctx >> 48) != 0xFFFFULL) return NULL;
+
+    for (uint32_t offset = 0x42A8U; offset < 0x185A0U; offset += 0x1588U) {
+        uint8_t* link = ctx + offset;
+        if (*(const volatile uint64_t*)(link + 0x30) != mac) continue;
+        uint8_t* device = *(void* const volatile*)(link + 0x638);
+        if (!device || ((uint64_t)device >> 48) != 0xFFFFULL ||
+            *(const volatile uint16_t*)(device + 0x28) != 0x054CU ||
+            (*(const volatile uint16_t*)(device + 0x2A) != 0x0CE6U &&
+             *(const volatile uint16_t*)(device + 0x2A) != 0x0DF2U)) {
+            break;
+        }
+        if (out_ctx) *out_ctx = ctx;
+        return link;
     }
     return NULL;
 }
@@ -1088,10 +1224,10 @@ RING0_FN static int controller_capacity(void* thread, struct CapacityArgs* args)
     if ((base >> 48) != 0xFFFF || (base & 0x3FFF) || !args || !args->request) return 22;
 
     struct CapacityRequest* r = args->request;
-    if (!r->address || (r->address >> 48) || r->restore > 1) return 22;
+    if (!r->address || (r->address >> 48) || r->restore > 1 || !r->syms.g_bt_ctx_ptr) return 22;
 
-    uint64_t lock_addr   = bt_find_lock_wrapper(base, "bt_sdio_lock");
-    uint64_t unlock_addr = bt_find_lock_wrapper(base, "bt_sdio_unlock");
+    uint64_t lock_addr   = r->syms.lock_fn;
+    uint64_t unlock_addr = r->syms.unlock_fn;
     if (!lock_addr && r->lock_off)     lock_addr   = base + r->lock_off;
     if (!unlock_addr && r->unlock_off) unlock_addr = base + r->unlock_off;
 
@@ -1107,7 +1243,7 @@ RING0_FN static int controller_capacity(void* thread, struct CapacityArgs* args)
     }
 
     int rc = 2; // Link not found
-    uint8_t* link = bt_find_link_entry(base, r->address, NULL);
+    uint8_t* link = bt_find_link_entry(r->syms.g_bt_ctx_ptr, r->address, NULL);
     if (link) {
         volatile uint32_t* capacity = (volatile uint32_t*)(link + 0x1574);
         uint32_t cur = *capacity;
@@ -1137,32 +1273,26 @@ RING0_FN static int controller_capacity(void* thread, struct CapacityArgs* args)
 
 RING0_FN static int bt_tune_link_cb(void* thread, struct BtTuneArgs* args) {
     (void)thread;
-    uint32_t low, high;
-    __asm__ volatile("rdmsr" : "=a"(low), "=d"(high) : "c"(0xC0000082));
-    uint64_t base = (((uint64_t)high << 32) | low) - 0x1C0;
-    if ((base >> 48) != 0xFFFF || (base & 0x3FFF) || !args || !args->request) return 22;
+    if (!args || !args->request) return 22;
 
     struct BtTuneRequest* r = args->request;
     if (!r->address || (r->address >> 48)) return 22;
 
-    uint64_t lock_addr   = bt_find_lock_wrapper(base, "bt_sdio_lock");
-    uint64_t unlock_addr = bt_find_lock_wrapper(base, "bt_sdio_unlock");
-    uint64_t cmd_addr = 0, fmt_addr = 0;
-    int f_rc = find_bt_cmd_fn(base, &cmd_addr, &fmt_addr);
-    if (!lock_addr || !unlock_addr || f_rc != 0) {
-        r->out_stage = (!lock_addr ? -10 : (!unlock_addr ? -11 : f_rc));
+    if (!r->syms.g_bt_ctx_ptr || !r->syms.lock_fn || !r->syms.unlock_fn ||
+        !r->syms.cmd_fn || !r->syms.fmt22_str) {
+        r->out_stage = -10;
         return 0;
     }
 
-    int (*lock)(void)   = (int (*)(void))lock_addr;
-    int (*unlock)(int)  = (int (*)(int))unlock_addr;
-    int (*cmd)(void*, unsigned, const char*, ...) = (int (*)(void*, unsigned, const char*, ...))cmd_addr;
+    int (*lock)(void)   = (int (*)(void))r->syms.lock_fn;
+    int (*unlock)(int)  = (int (*)(int))r->syms.unlock_fn;
+    int (*cmd)(void*, unsigned, const char*, ...) = (int (*)(void*, unsigned, const char*, ...))r->syms.cmd_fn;
 
     int lrc = lock();
     if (lrc) { r->out_stage = -20; return lrc; }
 
     uint8_t* context = NULL;
-    uint8_t* link = bt_find_link_entry(base, r->address, &context);
+    uint8_t* link = bt_find_link_entry(r->syms.g_bt_ctx_ptr, r->address, &context);
     if (link && context) {
         r->out_conn_state         = *(const volatile uint32_t*)(link + 0x1560);
         r->out_conn_policy_before = *(const volatile uint32_t*)(link + 0x1564);
@@ -1176,7 +1306,7 @@ RING0_FN static int bt_tune_link_cb(void* thread, struct BtTuneArgs* args) {
             }
         }
         if (r->out_handle != 0) {
-            const char* fmt22 = (const char*)fmt_addr;
+            const char* fmt22 = (const char*)r->syms.fmt22_str;
             const char* fmt2  = fmt22 + 1; // "2\0"
             if (r->enable_audio) {
                 // Full EDR ACL packets (0xCC18: enables 2-DH5 679B & 3-DH5 1021B) + disable/exit Sniff
@@ -1207,11 +1337,35 @@ RING0_FN static int bt_tune_link_cb(void* thread, struct BtTuneArgs* args) {
     return 0;
 }
 
+static void bt_resolve_kernel_syms_once(void) {
+    if (s_bt_syms.resolved) return;
+    struct BtResolveRequest req;
+    memset(&req, 0, sizeof(req));
+    long rc = daemon_syscall(SYS_KEXEC, (long)bt_resolve_kernel_syms_cb, (long)&req, 0);
+    if (rc == 0 && req.rc == 0 && req.syms.resolved) {
+        s_bt_syms = req.syms;
+        uint64_t b = s_bt_syms.kbase;
+        daemon_log(LOG_LEVEL_INFO,
+                   "DualSense BT: kernel syms resolved (ctx=+0x%llX[%u vs %u] lock=+0x%llX unlock=+0x%llX cmd=+0x%llX fmt22=+0x%llX)",
+                   (unsigned long long)(s_bt_syms.g_bt_ctx_ptr - b),
+                   s_bt_syms.ctx_votes, req.runner_up,
+                   (unsigned long long)(s_bt_syms.lock_fn   ? s_bt_syms.lock_fn   - b : 0),
+                   (unsigned long long)(s_bt_syms.unlock_fn ? s_bt_syms.unlock_fn - b : 0),
+                   (unsigned long long)(s_bt_syms.cmd_fn    ? s_bt_syms.cmd_fn    - b : 0),
+                   (unsigned long long)(s_bt_syms.fmt22_str ? s_bt_syms.fmt22_str - b : 0));
+    } else {
+        daemon_log(LOG_LEVEL_WARN, "DualSense BT: kernel sym resolve failed (ret=%ld rc=%d votes=%u runner_up=%u)",
+                   rc, req.rc, req.syms.ctx_votes, req.runner_up);
+    }
+}
+
 static void bt_set_audio_link_mode_internal(BtDevice *dev, bool audio_active) {
     if (!dev || !dev->address) return;
+    if (!s_bt_syms.resolved) bt_resolve_kernel_syms_once();
 
     struct BtTuneRequest treq;
     memset(&treq, 0, sizeof(treq));
+    treq.syms         = s_bt_syms;
     treq.address      = dev->address;
     treq.enable_audio = audio_active ? 1U : 0U;
     long trc = daemon_syscall(SYS_KEXEC, (long)bt_tune_link_cb, (long)&treq, 0);
@@ -1226,7 +1380,11 @@ static void bt_set_audio_link_mode_internal(BtDevice *dev, bool audio_active) {
 
 static int apply_controller_capacity(BtDevice* dev, int restore) {
     if (!dev || !dev->address) return -1;
+    if (!s_bt_syms.resolved) bt_resolve_kernel_syms_once();
+    if (!s_bt_syms.resolved) return -2;
+
     struct CapacityRequest req = {
+        .syms = s_bt_syms,
         .address = dev->address,
         .restore = restore ? 1U : 0U,
         .original = restore ? dev->original_capacity : 0U,
@@ -1621,7 +1779,7 @@ static void bt_check_timeouts(void) {
                        (unsigned long long)dev->address,
                        (unsigned long long)((now - dev->last_input_time) / 1000ULL),
                        dev->vpad_slot);
-            bt_dev_release(dev);
+            bt_dev_release(dev, false);
             daemon_notify("DualSense (Player %d) Disconnected", player);
             continue;
         }
@@ -1762,7 +1920,7 @@ void bt_driver_wait_and_poll(int timeout_ms, bool *out_stop_changed) {
                         int player = existing->vpad_slot >= 0 ? vpad_get_assigned_slot_num(existing->vpad_slot) : 1;
                         daemon_log(LOG_LEVEL_INFO, "DualSense BT (0x%llX): instant disconnect event (0x19), closing Slot %d",
                                    (unsigned long long)address, existing->vpad_slot);
-                        bt_dev_release(existing);
+                        bt_dev_release(existing, false);
                         daemon_notify("DualSense (Player %d) Disconnected", player);
                     }
                     continue;
@@ -2057,6 +2215,10 @@ int bt_driver_init(void) {
     s_bt_registered = true;
     s_bt_running = true;
 
+    // Resolve SceBtDriver kernel symbols once (g_bt_ctx, bt_sdio_lock/unlock, HCI cmd_fn, fmt22)
+    memset(&s_bt_syms, 0, sizeof(s_bt_syms));
+    bt_resolve_kernel_syms_once();
+
     // Initialize condvar/mutex for event-driven TX wakeup when headphones are off
     s_tx_sync_ok = false;
     s_tx_signaled = false;
@@ -2145,7 +2307,7 @@ void bt_driver_shutdown(void) {
 
     for (int i = 0; i < BT_MAX_DEVICES; ++i) {
         if (s_devices[i].address) {
-            bt_dev_release(&s_devices[i]);
+            bt_dev_release(&s_devices[i], true);
         }
     }
     bt_devices_reset();
@@ -2288,8 +2450,10 @@ typedef struct {
     uint32_t drops;
     uint32_t state_embedded;
     uint32_t rmb_tx;
+    uint32_t enc_max_us;
     uint32_t send_max_us;
     uint32_t gap_max_us;
+    uint32_t gaps_over_30ms;
     long     last_err;
 } BtTxAudioStats;
 
@@ -2300,9 +2464,25 @@ typedef struct {
     BtTxAudioStats txs;
     uint32_t      rmb_in;
     uint32_t      rmb_ovw;
+    uint8_t       hp_vol;
 } BtPendingAudioLog;
 
 static BtPendingAudioLog s_pending_log;
+
+static void bt_log_audio_stats_line(const char *tag, const BtAudioStats *as,
+                                    const BtTxAudioStats *txs, uint32_t rmb_in,
+                                    uint32_t rmb_ovw, uint8_t hp_vol) {
+    uint32_t fmin = (as->fifo_min == 0xFFFFFFFFU) ? 0 : as->fifo_min;
+    daemon_log(LOG_LEVEL_INFO,
+               "bt_audio [%s]: pkts=%u vol=%u underrun=%u trim=%u busy=%u drop=%u(err=0x%lX) state90=%u rmb=%u/%u(ovw=%u) fifo=%u..%u peak=%u clip=%u enc_max=%uus send_max=%uus gap_max=%u.%ums(g30=%u)",
+               tag, as->pkts, (unsigned)hp_vol, as->underruns, as->trims,
+               txs->busy_retries, txs->drops, txs->last_err, txs->state_embedded,
+               txs->rmb_tx, rmb_in, rmb_ovw,
+               fmin, as->fifo_max, (unsigned)as->in_peak, as->clips,
+               txs->enc_max_us, txs->send_max_us,
+               txs->gap_max_us / 1000U, (txs->gap_max_us % 1000U) / 100U,
+               txs->gaps_over_30ms);
+}
 
 static void bt_flush_pending_audio_log(void) {
     if (!s_pending_log.ready) return;
@@ -2311,14 +2491,7 @@ static void bt_flush_pending_audio_log(void) {
     __sync_synchronize();
     s_pending_log.ready = false;
 
-    uint32_t fmin = (p.as.fifo_min == 0xFFFFFFFFU) ? 0 : p.as.fifo_min;
-    daemon_log(LOG_LEVEL_INFO,
-               "bt_audio [%s]: pkts=%u underrun=%u trim=%u busy=%u drop=%u(err=0x%lX) state90=%u rmb=%u/%u(ovw=%u) fifo=%u..%u send_max=%uus gap_max=%u.%ums",
-               p.tag, p.as.pkts, p.as.underruns, p.as.trims,
-               p.txs.busy_retries, p.txs.drops, p.txs.last_err, p.txs.state_embedded,
-               p.txs.rmb_tx, p.rmb_in, p.rmb_ovw,
-               fmin, p.as.fifo_max, p.txs.send_max_us,
-               p.txs.gap_max_us / 1000U, (p.txs.gap_max_us % 1000U) / 100U);
+    bt_log_audio_stats_line(p.tag, &p.as, &p.txs, p.rmb_in, p.rmb_ovw, p.hp_vol);
 }
 
 static void bt_tx_publish_audio_stats(const char *tag, BtDevice *sdev, BtTxAudioStats *txs, bool direct_log) {
@@ -2329,6 +2502,7 @@ static void bt_tx_publish_audio_stats(const char *tag, BtDevice *sdev, BtTxAudio
     uint32_t cur_ovw = sdev ? sdev->rmb_ovw : 0;
     uint32_t d_in    = sdev ? (cur_in - sdev->tx_last_rmb_in) : 0;
     uint32_t d_ovw   = sdev ? (cur_ovw - sdev->tx_last_rmb_ovw) : 0;
+    uint8_t  hp_vol  = sdev ? sdev->out.hp_vol : 0;
     if (sdev) {
         sdev->tx_last_rmb_in  = cur_in;
         sdev->tx_last_rmb_ovw = cur_ovw;
@@ -2340,29 +2514,19 @@ static void bt_tx_publish_audio_stats(const char *tag, BtDevice *sdev, BtTxAudio
     }
 
     if (direct_log) {
-        uint32_t fmin = (as.fifo_min == 0xFFFFFFFFU) ? 0 : as.fifo_min;
-        daemon_log(LOG_LEVEL_INFO,
-                   "bt_audio [%s]: pkts=%u underrun=%u trim=%u busy=%u drop=%u(err=0x%lX) state90=%u rmb=%u/%u(ovw=%u) fifo=%u..%u send_max=%uus gap_max=%u.%ums",
-                   tag, as.pkts, as.underruns, as.trims,
-                   txs->busy_retries, txs->drops, txs->last_err, txs->state_embedded,
-                   txs->rmb_tx, d_in, d_ovw,
-                   fmin, as.fifo_max, txs->send_max_us,
-                   txs->gap_max_us / 1000U, (txs->gap_max_us % 1000U) / 100U);
+        bt_log_audio_stats_line(tag, &as, txs, d_in, d_ovw, hp_vol);
     } else if (!s_pending_log.ready) {
-        // Only log periodic 30s lines when an anomaly occurred (final summary always logs on unplug)
-        bool anomaly = (as.underruns > 0 || as.trims > 0 || txs->drops > 0 ||
-                        d_ovw > 0 || txs->gap_max_us >= 45000U);
-        if (anomaly) {
-            size_t i = 0;
-            for (; tag[i] && i < sizeof(s_pending_log.tag) - 1; ++i) s_pending_log.tag[i] = tag[i];
-            s_pending_log.tag[i]  = '\0';
-            s_pending_log.as      = as;
-            s_pending_log.txs     = *txs;
-            s_pending_log.rmb_in  = d_in;
-            s_pending_log.rmb_ovw = d_ovw;
-            __sync_synchronize();
-            s_pending_log.ready = true;
-        }
+        // Always publish every 30s window off-thread so full diagnostics stay on with zero TX I/O
+        size_t i = 0;
+        for (; tag[i] && i < sizeof(s_pending_log.tag) - 1; ++i) s_pending_log.tag[i] = tag[i];
+        s_pending_log.tag[i]  = '\0';
+        s_pending_log.as      = as;
+        s_pending_log.txs     = *txs;
+        s_pending_log.rmb_in  = d_in;
+        s_pending_log.rmb_ovw = d_ovw;
+        s_pending_log.hp_vol  = hp_vol;
+        __sync_synchronize();
+        s_pending_log.ready = true;
     }
     memset(txs, 0, sizeof(*txs));
 }
@@ -2546,7 +2710,10 @@ static void *bt_tx_thread_main(void *arg) {
             continue;
         }
 
+        uint64_t enc_start_ns = daemon_sys_time_ns();
         uint64_t step_ns = bt_audio_produce_pair(s_opus0, s_opus1);
+        uint32_t enc_us = (uint32_t)((daemon_sys_time_ns() - enc_start_ns) / 1000ULL);
+        if (enc_us > txs.enc_max_us) txs.enc_max_us = enc_us;
 
         // Snapshot dirty fields and embed native 0x90 block inside 0x39 ONLY when something changed
         BtOutState snap;
@@ -2566,10 +2733,10 @@ static void *bt_tx_thread_main(void *arg) {
         s_pkt[2] = 0x91; // audio control header sub-packet
         s_pkt[3] = 6;
         s_pkt[4] = 0x7E; // bit 0 MUST be 0 (mic duplex off -> keeps 78B 0x31 inputs)
-        s_pkt[5] = 64;
-        s_pkt[6] = 64;
-        s_pkt[7] = 64;
-        s_pkt[8] = 64;
+        s_pkt[5] = 96;   // DualSense native jitter buffer depth (rebalanced from PS4 RAM FIFO)
+        s_pkt[6] = 96;
+        s_pkt[7] = 96;
+        s_pkt[8] = 96;
         s_pkt[9] = audio_pkt_ctr;
 
         size_t off = 10;
@@ -2632,6 +2799,7 @@ static void *bt_tx_thread_main(void *arg) {
         if (last_send_ns != 0) {
             uint32_t gap_us = (uint32_t)((send_end_ns - last_send_ns) / 1000ULL);
             if (gap_us > txs.gap_max_us) txs.gap_max_us = gap_us;
+            if (gap_us >= 30000U) txs.gaps_over_30ms++;
         }
         last_send_ns = send_end_ns;
 
