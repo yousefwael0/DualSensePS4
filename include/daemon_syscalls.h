@@ -31,6 +31,7 @@ int daemon_kernel_notify(const char *message);
 int daemon_kernel_thread_create(void *out_thread, void *(*func)(void*), void *arg, const char *name);
 int daemon_kernel_thread_join(void *thread);
 int daemon_kernel_thread_setprio(void *thread, int prio);
+int daemon_kernel_self_setprio(int prio);
 int daemon_kernel_mutex_init(void **out_mtx, const char *name);
 void daemon_kernel_mutex_destroy(void **mtx);
 int daemon_kernel_mutex_lock(void **mtx);

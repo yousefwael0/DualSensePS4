@@ -10,7 +10,7 @@
 #include <stdbool.h>
 #include <stdint.h>
 
-#define DUALSENSEPS4_VERSION "1.2.2"
+#define DUALSENSEPS4_VERSION "1.2.3"
 
 static volatile bool g_running = true;
 
@@ -37,6 +37,8 @@ int main(int argc, char *argv[]) {
     daemon_log_init();
     daemon_log(LOG_LEVEL_INFO, "=== DualSensePS4 v" DUALSENSEPS4_VERSION " Starting ===");
     daemon_kernel_init();
+    int main_prc = daemon_kernel_self_setprio(256);
+    daemon_log(LOG_LEVEL_INFO, "Main input thread prio=256 rc=0x%X", (unsigned)main_prc);
 
     daemon_sys_mkdir("/data", 0777);
     daemon_sys_mkdir("/data/dualsenseps4", 0777);

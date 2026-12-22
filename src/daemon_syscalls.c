@@ -162,6 +162,7 @@ typedef int (*sceKernelSendNotificationRequest_t)(int, KernelNotificationRequest
 typedef int (*scePthreadCreate_t)(void*, const void*, void* (*)(void*), void*, const char*);
 typedef int (*scePthreadJoin_t)(void*, void**);
 typedef int (*scePthreadSetprio_t)(void*, int);
+typedef void* (*scePthreadSelf_t)(void);
 typedef int (*scePthreadMutexInit_t)(void**, const void*, const char*);
 typedef int (*scePthreadMutexDestroy_t)(void**);
 typedef int (*scePthreadMutexLock_t)(void**);
@@ -177,6 +178,7 @@ static sceKernelSendNotificationRequest_t p_send_notif = NULL;
 static scePthreadCreate_t p_pthread_create = NULL;
 static scePthreadJoin_t p_pthread_join = NULL;
 static scePthreadSetprio_t p_pthread_setprio = NULL;
+static scePthreadSelf_t p_pthread_self = NULL;
 static scePthreadMutexInit_t p_mtx_init = NULL;
 static scePthreadMutexDestroy_t p_mtx_destroy = NULL;
 static scePthreadMutexLock_t p_mtx_lock = NULL;
@@ -219,6 +221,7 @@ void daemon_kernel_init(void) {
                 p_pthread_create = pc;
                 p_pthread_join = pj;
                 daemon_sys_dlsym(h, "scePthreadSetprio", (void**)&p_pthread_setprio);
+                daemon_sys_dlsym(h, "scePthreadSelf", (void**)&p_pthread_self);
                 daemon_sys_dlsym(h, "sceKernelSendNotificationRequest", (void**)&p_send_notif);
                 resolve_sync_syms(h);
                 break;
@@ -245,6 +248,8 @@ void daemon_kernel_init(void) {
             if (!p_send_notif) daemon_sys_dlsym(h, "sceKernelSendNotificationRequest", (void**)&p_send_notif);
             if (!p_pthread_create) daemon_sys_dlsym(h, "scePthreadCreate", (void**)&p_pthread_create);
             if (!p_pthread_join) daemon_sys_dlsym(h, "scePthreadJoin", (void**)&p_pthread_join);
+            if (!p_pthread_setprio) daemon_sys_dlsym(h, "scePthreadSetprio", (void**)&p_pthread_setprio);
+            if (!p_pthread_self) daemon_sys_dlsym(h, "scePthreadSelf", (void**)&p_pthread_self);
             resolve_sync_syms(h);
         }
     }
@@ -287,6 +292,14 @@ int daemon_kernel_thread_setprio(void *thread, int prio) {
     daemon_kernel_init();
     if (!p_pthread_setprio || !thread) return -1;
     return p_pthread_setprio(thread, prio);
+}
+
+int daemon_kernel_self_setprio(int prio) {
+    daemon_kernel_init();
+    if (!p_pthread_setprio || !p_pthread_self) return -1;
+    void *self = p_pthread_self();
+    if (!self) return -1;
+    return p_pthread_setprio(self, prio);
 }
 
 int daemon_kernel_mutex_init(void **out_mtx, const char *name) {

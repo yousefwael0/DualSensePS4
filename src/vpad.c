@@ -56,9 +56,6 @@ typedef struct {
     bool active;
     VPadSource source;
     uint64_t device_key;
-    uint64_t last_send_time_us;
-    OrbisPadData last_sent_data;
-    bool has_sent_first;
     uint8_t last_rumble_lg;
     uint8_t last_rumble_sm;
     uint8_t last_color_r;
@@ -73,6 +70,7 @@ typedef struct {
     bool has_set_battery;
     uint8_t last_jack_type;
     uint64_t last_vol_poll_us;
+    bool user_bound;
 } VPadSlotState;
 
 static VPadSlotState g_slots[VPAD_MAX_SLOTS];
@@ -761,11 +759,6 @@ static int vpad_elevate_creds(int restore) {
     return -1;
 }
 
-static inline int abs_diff(int a, int b) {
-    int d = a - b;
-    return d < 0 ? -d : d;
-}
-
 static int load_prx(const char *name, int *out_h) {
     char path[256];
     int h = 0;
@@ -779,6 +772,26 @@ static int load_prx(const char *name, int *out_h) {
         return 0;
     }
     return -1;
+}
+
+static int count_logged_in_users(void) {
+    if (!p_sceUserServiceGetLoginUserIdList) return -1;
+    SceUserServiceLoginUserIdList list;
+    memset(&list, 0, sizeof(list));
+    for (int i = 0; i < SCE_USER_SERVICE_MAX_LOGIN_USERS; i++) {
+        list.userId[i] = SCE_USER_SERVICE_USER_ID_INVALID;
+    }
+    if (p_sceUserServiceGetLoginUserIdList(&list) != 0) return -1;
+
+    int count = 0;
+    for (int i = 0; i < SCE_USER_SERVICE_MAX_LOGIN_USERS; i++) {
+        if (list.userId[i] != SCE_USER_SERVICE_USER_ID_INVALID &&
+            list.userId[i] != 0 &&
+            (uint32_t)list.userId[i] != 0xFFFFFFFFU) {
+            count++;
+        }
+    }
+    return count;
 }
 
 static void init_user_service(void) {
@@ -909,22 +922,11 @@ int vpad_slot_open_dev(VPadSource source, uint64_t device_key, int *out_slot) {
     neutral.count = 1;
     neutral.timestamp = daemon_sys_time_us();
     p_scePadVirtualDeviceInsertData(vHandle, &neutral);
-    g_slots[slot].last_sent_data = neutral;
-    g_slots[slot].last_send_time_us = neutral.timestamp;
-    g_slots[slot].has_sent_first = true;
 
     // Snapshot current logged-in user count so we can detect future Log Out events
-    if (p_sceUserServiceGetLoginUserIdList) {
-        SceUserServiceLoginUserIdList ulist;
-        memset(&ulist, 0, sizeof(ulist));
-        for (int i = 0; i < SCE_USER_SERVICE_MAX_LOGIN_USERS; i++) ulist.userId[i] = SCE_USER_SERVICE_USER_ID_INVALID;
-        if (p_sceUserServiceGetLoginUserIdList(&ulist) == 0) {
-            int n = 0;
-            for (int i = 0; i < SCE_USER_SERVICE_MAX_LOGIN_USERS; i++) {
-                if (ulist.userId[i] != SCE_USER_SERVICE_USER_ID_INVALID && ulist.userId[i] != 0 && (uint32_t)ulist.userId[i] != 0xFFFFFFFFU) n++;
-            }
-            s_last_login_count = n;
-        }
+    int n_users = count_logged_in_users();
+    if (n_users >= 0) {
+        s_last_login_count = n_users;
     }
 
     if (out_slot) *out_slot = slot;
@@ -957,15 +959,18 @@ void vpad_slot_close(int slot) {
     g_slots[slot].handle = -1;
 }
 
-bool vpad_slot_is_active(int slot) {
-    return (slot >= 0 && slot < VPAD_MAX_SLOTS) ? g_slots[slot].active : false;
-}
-
 int vpad_get_assigned_slot_num(int slot) {
     if (slot >= 0 && slot < VPAD_MAX_SLOTS && g_slots[slot].active) {
         return g_slots[slot].assigned_slot;
     }
     return 1;
+}
+
+bool vpad_is_user_bound_slot(int slot) {
+    if (slot >= 0 && slot < VPAD_MAX_SLOTS && g_slots[slot].active) {
+        return g_slots[slot].user_bound;
+    }
+    return false;
 }
 
 void vpad_shutdown(void) {
@@ -985,38 +990,7 @@ int vpad_send_data_slot(int slot, const OrbisPadData *data) {
     VPadSlotState *s = &g_slots[slot];
     uint64_t now = daemon_sys_time_us();
 
-    bool has_touch = (data->touch.fingers > 0) || ((data->buttons & DS4_BUTTON_TOUCHPAD) != 0);
-    bool has_motion = (data->acell.x > 0.05f || data->acell.x < -0.05f ||
-                       data->acell.y > 0.05f || data->acell.y < -0.05f ||
-                       data->acell.z > 0.05f || data->acell.z < -0.05f);
-
-    bool is_neutral = (data->buttons == 0 &&
-                       !has_touch && !has_motion &&
-                       data->analogButtons.l2 == 0 &&
-                       data->analogButtons.r2 == 0 &&
-                       abs_diff(data->leftStick.x, 128) <= 4 &&
-                       abs_diff(data->leftStick.y, 128) <= 4 &&
-                       abs_diff(data->rightStick.x, 128) <= 4 &&
-                       abs_diff(data->rightStick.y, 128) <= 4);
-
-    bool state_changed = !s->has_sent_first ||
-        (data->buttons != s->last_sent_data.buttons) ||
-        (data->leftStick.x != s->last_sent_data.leftStick.x) ||
-        (data->leftStick.y != s->last_sent_data.leftStick.y) ||
-        (data->rightStick.x != s->last_sent_data.rightStick.x) ||
-        (data->rightStick.y != s->last_sent_data.rightStick.y) ||
-        (data->analogButtons.l2 != s->last_sent_data.analogButtons.l2) ||
-        (data->analogButtons.r2 != s->last_sent_data.analogButtons.r2) ||
-        (data->touch.fingers != s->last_sent_data.touch.fingers) ||
-        (data->touch.fingers > 0 && (data->touch.touch[0].x != s->last_sent_data.touch.touch[0].x ||
-                                     data->touch.touch[0].y != s->last_sent_data.touch.touch[0].y)) ||
-        has_motion;
-
-    // Rate-limit to 60 Hz only when completely unchanged and idle; full 250 Hz on any change
-    if (is_neutral && !state_changed) {
-        if ((now - s->last_send_time_us) < 16666ULL) return 0;
-    }
-
+    // Pure 1:1 passthrough of every 250 Hz Bluetooth input report (zero invented throttling)
     OrbisPadData send_data = *data;
     send_data.count = 1;
     send_data.connected = 1;
@@ -1031,12 +1005,7 @@ int vpad_send_data_slot(int slot, const OrbisPadData *data) {
         send_data.vel.z = 1.0f;
     }
 
-    int ret = p_scePadVirtualDeviceInsertData(s->handle, &send_data);
-    s->last_send_time_us = now;
-    s->last_sent_data = send_data;
-    s->has_sent_first = true;
-
-    return ret;
+    return p_scePadVirtualDeviceInsertData(s->handle, &send_data);
 }
 
 void vpad_poll_rumble(void) {
@@ -1059,30 +1028,22 @@ void vpad_poll_rumble(void) {
         uint8_t cb = setting[7];
         uint8_t brightness = (setting[12] <= 2) ? setting[12] : 0;
 
+        // PS4 SceShellCore leaves raw RGB at (0,0,0) or unbound (12,23,29) until user binding completes
+        if (!g_slots[i].user_bound &&
+            (cr != 0 || cg != 0 || cb != 0) &&
+            (cr != 12 || cg != 23 || cb != 29)) {
+            g_slots[i].user_bound = true;
+        }
+
         bool rumble_changed = !g_slots[i].has_sent_output ||
                               (lg != g_slots[i].last_rumble_lg || sm != g_slots[i].last_rumble_sm);
         bool color_changed  = !g_slots[i].has_sent_output ||
                               (cr != g_slots[i].last_color_r || cg != g_slots[i].last_color_g ||
                                cb != g_slots[i].last_color_b || brightness != g_slots[i].last_brightness);
-        // DualSense MCU has a ~5s hardware rumble timeout, so refresh active rumble every 100ms
-        bool keepalive      = ((lg > 0 || sm > 0) && (now - g_slots[i].last_rumble_send_us >= 100000ULL));
+        // Match PS5 0xBC18B6 1-second state refresh while active rumble is non-zero
+        bool keepalive      = ((lg > 0 || sm > 0) && (now - g_slots[i].last_rumble_send_us >= 1000000ULL));
 
-        bool should_send = false;
-        if (rumble_changed) {
-            if (lg == 0 && sm == 0) {
-                should_send = true;
-            } else if (!g_slots[i].has_sent_output || (now - g_slots[i].last_rumble_send_us >= 15000ULL)) {
-                should_send = true;
-            }
-        } else if (color_changed) {
-            if (!g_slots[i].has_sent_output || (now - g_slots[i].last_rumble_send_us >= 20000ULL)) {
-                should_send = true;
-            }
-        } else if (keepalive) {
-            should_send = true;
-        }
-
-        if (should_send) {
+        if (rumble_changed || color_changed || keepalive) {
             g_slots[i].last_rumble_lg = lg;
             g_slots[i].last_rumble_sm = sm;
             g_slots[i].last_color_r = cr;
@@ -1092,16 +1053,17 @@ void vpad_poll_rumble(void) {
             g_slots[i].has_sent_output = true;
             g_slots[i].last_rumble_send_us = now;
 
-            // Bright (0): raw 1:1 RGB; Medium (1): 50%; Dim (2): ~17%
+            // Sony PS5 0xBC230F + 0xBCC9E0 exact rounded brightness scaling:
+            // Bright (0): 100%; Medium (1): 50% (0x80/0xFF); Dim (2): 25% (0x40/0xFF)
             uint8_t color[3] = { cr, cg, cb };
             if (brightness == 1) {
-                color[0] = (uint8_t)(cr / 2);
-                color[1] = (uint8_t)(cg / 2);
-                color[2] = (uint8_t)(cb / 2);
+                color[0] = (uint8_t)(((uint32_t)cr * 50U + 50U) / 100U);
+                color[1] = (uint8_t)(((uint32_t)cg * 50U + 50U) / 100U);
+                color[2] = (uint8_t)(((uint32_t)cb * 50U + 50U) / 100U);
             } else if (brightness == 2) {
-                color[0] = (uint8_t)(cr / 6);
-                color[1] = (uint8_t)(cg / 6);
-                color[2] = (uint8_t)(cb / 6);
+                color[0] = (uint8_t)(((uint32_t)cr * 25U + 50U) / 100U);
+                color[1] = (uint8_t)(((uint32_t)cg * 25U + 50U) / 100U);
+                color[2] = (uint8_t)(((uint32_t)cb * 25U + 50U) / 100U);
             }
             bt_driver_send_rumble_slot(i, lg, sm, color, brightness);
         }
@@ -1134,21 +1096,8 @@ void vpad_check_logout(void) {
         return;
     }
 
-    SceUserServiceLoginUserIdList list;
-    memset(&list, 0, sizeof(list));
-    for (int i = 0; i < SCE_USER_SERVICE_MAX_LOGIN_USERS; i++) {
-        list.userId[i] = SCE_USER_SERVICE_USER_ID_INVALID;
-    }
-    if (p_sceUserServiceGetLoginUserIdList(&list) != 0) return;
-
-    int num_logged_in = 0;
-    for (int i = 0; i < SCE_USER_SERVICE_MAX_LOGIN_USERS; i++) {
-        if (list.userId[i] != SCE_USER_SERVICE_USER_ID_INVALID &&
-            list.userId[i] != 0 &&
-            (uint32_t)list.userId[i] != 0xFFFFFFFFU) {
-            num_logged_in++;
-        }
-    }
+    int num_logged_in = count_logged_in_users();
+    if (num_logged_in < 0) return;
 
     if (s_last_login_count < 0) {
         s_last_login_count = num_logged_in;
