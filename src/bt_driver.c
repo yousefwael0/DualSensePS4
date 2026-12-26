@@ -5,12 +5,11 @@
 #include "bt_driver.h"
 #include "bt_audio.h"
 #include "daemon_syscalls.h"
+#include "kernel.h"
 #include "vpad.h"
 #include "log.h"
 #include <string.h>
 #include <stdio.h>
-
-#define RING0_FN __attribute__((target("general-regs-only")))
 
 // PS4 Registry key for Settings > Power Save Settings > Set Time Until Controllers Turn Off
 #define SCE_REGMGR_KEY_CONTROLLER_OFF 0x02820400
@@ -72,7 +71,7 @@ static bool s_stop_watch_ok = false;
 static bool s_bt_registered = false;
 static int s_bt_reg_count = 0;
 static int s_bt_edge_reg_count = 0;
-static uint32_t s_current_fw_bcd = 0x1352;
+static uint32_t s_current_fw_bcd = 0;
 
 // DualSense IMU Calibration & 3D Motion Orientation State
 typedef struct {
@@ -446,454 +445,249 @@ static uint32_t bt_calc_crc32(uint8_t prefix, const uint8_t* data, size_t len) {
 }
 
 // -------------------------------------------------------------
-// Kernel Allowlist Patching (Multi-Firmware Hybrid: Verified Table + Safe AOB SigScan)
+// Firmware-Agnostic Kernel Allowlist Patch
+// Anchors off /dev/bt cdevsw and locates all 5 Thrustmaster (044F:1000)
+// allowlist checks dynamically (accepting both unpatched and patched bytes).
 // -------------------------------------------------------------
 
+#define ALLOWLIST_PAIRS 5
+
 struct PatchRequest {
-    int restore;
-    uint32_t fw_version;             // BCD (e.g. 0x1250, 0x1100, 0x0900, 0x1352)
-    int is_dynamic;                  // Output: 0 for static table, 1 for dynamic resolution
-    int detail_code;                 // Output: internal diagnostic code
-    uint32_t pair_count;             // Output: number of pairs patched (5 or 6)
-    uint32_t n_vid_found;
-    uint32_t n_pid_found;
-    uint32_t discovered_vids[8];
-    uint32_t discovered_pids[8];
-    uint32_t discovered_offsets[12]; // Output: Discovered offsets for future static tables (up to 6 pairs)
-    uint32_t discovered_lock;        // Output: Discovered lock offset
-    uint32_t discovered_unlock;      // Output: Discovered unlock offset
+    int      restore;
+    int      use_cached;
+    uint32_t offsets[ALLOWLIST_PAIRS * 2]; // In/Out: 5 (VID, PID) offsets from kbase
+    uint32_t pair_count;
+    int      detail_code;
 };
 
 struct PatchArgs {
-    void* function;
+    void*                function;
     struct PatchRequest* request;
 };
 
-// -------------------------------------------------------------
-// Dynamic AOB Scanner Cache
-// -------------------------------------------------------------
-static uint32_t s_dyn_offsets[12];
-static uint32_t s_dyn_offsets_count = 0;
-static bool     s_dyn_offsets_valid = false;
+static uint32_t s_allowlist_offsets[ALLOWLIST_PAIRS * 2];
+static bool     s_allowlist_cached = false;
 
-// Helper: Check if p points to a CMP immediate operand
-RING0_FN static inline bool aob_is_cmp_imm(const uint8_t* p) {
+RING0_FN static inline bool aob_is_cmp_imm(const volatile uint8_t* p) {
     uint8_t b1 = p[-1];
     uint8_t b2 = p[-2];
     uint8_t b3 = p[-3];
     // 3D id (CMP eax, id)
     if (b1 == 0x3D) return true;
-    // 81 /7 id (CMP r/m32, id) -> ModR/M byte has reg field == 7 ((b >> 3) & 7 == 7)
+    // 81 /7 id (CMP r/m32, id)
     if (b2 == 0x81 && ((b1 >> 3) & 7) == 7) return true;
     if (b3 == 0x81 && ((b2 >> 3) & 7) == 7) return true;
     return false;
 }
 
-#define AOB_SAFE_SCAN_START 0x004E0000UL
-#define AOB_SAFE_SCAN_END   0x00660000UL
-
-RING0_FN static int aob_find_allowlist_offsets(uint64_t base, uint32_t out_offsets[12], uint32_t* out_count, uint32_t* out_lock, uint32_t* out_unlock, struct PatchRequest* req) {
-    uint32_t raw_vids[12];
-    uint32_t vids[8];
-    uint32_t pids[8];
-    int n_raw_vid = 0, n_vid = 0, n_pid = 0;
-
-    // 1. VID Phase: Scan safe kernel window for CMP imm32 == 0x044F (Thrustmaster VID)
-    for (uint64_t a = base + AOB_SAFE_SCAN_START; a + 4 <= base + AOB_SAFE_SCAN_END; ++a) {
-        if (*(const volatile uint32_t*)a == 0x0000044FUL) {
-            if (aob_is_cmp_imm((const uint8_t*)a)) {
-                if (n_raw_vid < 12) raw_vids[n_raw_vid++] = (uint32_t)(a - base);
+RING0_FN static uint64_t aob_find_cmp_near(uint64_t target, uint64_t radius,
+                                           uint64_t lo, uint64_t hi, uint32_t imm) {
+    if (lo + 4ULL > hi) return 0;
+    for (uint64_t d = 0; d <= radius; ++d) {
+        if (target + d >= lo + 3ULL && target + d + 4ULL <= hi) {
+            uint64_t a = target + d;
+            if (*(const volatile uint32_t*)a == imm && aob_is_cmp_imm((const volatile uint8_t*)a)) {
+                return a;
+            }
+        }
+        if (d > 0 && target >= d && target - d >= lo + 3ULL && target - d + 4ULL <= hi) {
+            uint64_t a = target - d;
+            if (*(const volatile uint32_t*)a == imm && aob_is_cmp_imm((const volatile uint8_t*)a)) {
+                return a;
             }
         }
     }
-
-    // Locate the 5-VID bthid allowlist cluster (spanning ~0x4A65 bytes, <= 0x8000 bytes).
-    // On FW 12.00..13.52 an isolated 0x044F comparison exists ~85 KB earlier at 0x59xxxx;
-    // selecting the compact 5-VID cluster skips any isolated pre/post false positives.
-    int cluster_start = -1;
-    for (int s = 0; s + 4 < n_raw_vid; ++s) {
-        uint32_t span = raw_vids[s + 4] - raw_vids[s];
-        uint32_t d01  = raw_vids[s + 1] - raw_vids[s];
-        if (span <= 0x8000UL && d01 >= 0x400UL && d01 <= 0x1000UL) {
-            cluster_start = s;
-            break;
-        }
-    }
-
-    if (cluster_start >= 0) {
-        for (int i = 0; i < 5; ++i) {
-            vids[i] = raw_vids[cluster_start + i];
-        }
-        n_vid = 5;
-    } else {
-        for (int i = 0; i < n_raw_vid && i < 8; ++i) {
-            vids[i] = raw_vids[i];
-        }
-        n_vid = (n_raw_vid < 8) ? n_raw_vid : 8;
-    }
-
-    if (req) {
-        req->n_vid_found = n_vid;
-        for (int i = 0; i < n_vid && i < 8; ++i) req->discovered_vids[i] = vids[i];
-    }
-
-    // Accept 5 or 6 VIDs
-    if (n_vid < 5 || n_vid > 6) {
-        return 0x310 + n_vid; // Unexpected VID count
-    }
-
-    // 2. PID Phase: Search inside the cluster window around the detected VIDs.
-    // In Orbis OS bthid, all VIDs and PIDs reside within a compact span.
-    uint64_t pid_win_start = (base + vids[0] > 0x800) ? (base + vids[0] - 0x800) : (base + vids[0]);
-    uint64_t pid_win_end   = base + vids[n_vid - 1] + 0x8000;
-    if (pid_win_end > base + AOB_SAFE_SCAN_END) pid_win_end = base + AOB_SAFE_SCAN_END;
-
-    for (uint64_t a = pid_win_start; a + 4 <= pid_win_end; ++a) {
-        if (*(const volatile uint32_t*)a == 0x00001000UL) {
-            if (aob_is_cmp_imm((const uint8_t*)a)) {
-                if (n_pid < 8) pids[n_pid++] = (uint32_t)(a - base);
-            }
-        }
-    }
-
-    if (req) {
-        req->n_pid_found = n_pid;
-        for (int i = 0; i < n_pid && i < 8; ++i) req->discovered_pids[i] = pids[i];
-    }
-
-    if (n_pid < 5) {
-        return 0x320 + n_pid; // Expected at least 5 Thrustmaster PIDs
-    }
-
-    // 3. Structural Delta Matching: assign each VID to its architectural companion PID
-    // Sony compiler produces invariant deltas across PS4 kernels:
-    // Pair 0: +0x30, Pair 1: +0x33, Pair 2: +0xBF2, Pair 3: +0x4E1, Pair 4: +0x4F3
-    static const uint32_t s_arch_deltas[5] = { 0x30, 0x33, 0xBF2, 0x4E1, 0x4F3 };
-    bool pid_used[8] = {false};
-    uint32_t pairs = 0;
-
-    for (int i = 0; i < n_vid && pairs < 5; ++i) {
-        uint32_t v = vids[i];
-        int best_idx = -1;
-
-        // Pass A: Exact architectural delta match (within +- 16 bytes for padding)
-        if (i < 5) {
-            uint32_t target = v + s_arch_deltas[i];
-            for (int j = 0; j < n_pid; ++j) {
-                if (pid_used[j]) continue;
-                uint32_t p = pids[j];
-                uint32_t diff = (p > target) ? (p - target) : (target - p);
-                if (diff <= 16) {
-                    best_idx = j;
-                    break;
-                }
-            }
-        }
-
-        // Pass B Fallback: Prefer forward PID within 4096 bytes
-        if (best_idx < 0) {
-            uint32_t best_dist = 0xFFFFFFFFU;
-            for (int j = 0; j < n_pid; ++j) {
-                if (pid_used[j]) continue;
-                uint32_t p = pids[j];
-                if (p > v && (p - v) < 4096) {
-                    uint32_t dist = p - v;
-                    if (dist < best_dist) {
-                        best_dist = dist;
-                        best_idx = j;
-                    }
-                }
-            }
-        }
-
-        // Pass C Fallback: Closest available overall
-        if (best_idx < 0) {
-            uint32_t best_dist = 0xFFFFFFFFU;
-            for (int j = 0; j < n_pid; ++j) {
-                if (pid_used[j]) continue;
-                uint32_t p = pids[j];
-                uint32_t dist = (p > v) ? (p - v) : (v - p);
-                if (dist < best_dist) {
-                    best_dist = dist;
-                    best_idx = j;
-                }
-            }
-        }
-
-        if (best_idx >= 0) {
-            pid_used[best_idx] = true;
-            out_offsets[2 * pairs]     = v;
-            out_offsets[2 * pairs + 1] = pids[best_idx];
-            ++pairs;
-        }
-    }
-
-    if (pairs < 5) {
-        return 0x330 + pairs;
-    }
-
-    *out_count = pairs;
-
-    // 4. Resolve lock / unlock mutexes relative to the first VID anchor (12.50 delta = -0xA226 and -0xA1A6)
-    int64_t delta = (int64_t)((base + vids[0]) - (base + 0x5B0DA6));
-    uint64_t lock_cand   = (base + 0x5A6B80) + delta;
-    uint64_t unlock_cand = (base + 0x5A6C00) + delta;
-
-    if ((*(const volatile uint32_t*)lock_cand & 0x00FFFFFF) == 0x00E58948 ||
-        *(const volatile uint8_t*)lock_cand == 0x55) {
-        *out_lock   = (uint32_t)(lock_cand - base);
-        *out_unlock = (uint32_t)(unlock_cand - base);
-    } else {
-        *out_lock   = 0;
-        *out_unlock = 0;
-    }
-
     return 0;
 }
 
-/**
- * Ring 0 Kernel Execution callback (invoked via syscall 11 / kexec)
- * Hybrid Multi-Firmware: Verified Table (12.50) + Safe Contextual AOB Scanner (Other FW)
- */
+RING0_FN static bool aob_match_allowlist_cluster(uint64_t kbase, uint64_t scan_lo, uint64_t scan_hi,
+                                                 uint32_t vid_imm, uint32_t pid_imm,
+                                                 uint32_t out_offsets[ALLOWLIST_PAIRS * 2]) {
+    // Structural spacing between the 5 Thrustmaster VID checks and their companion PID checks
+    // (invariant across PS4 FW 9.00 - 13.52):
+    //   v1 - v0 ~ +0x870, v2 - v0 ~ +0x4632, v3 - v2 ~ +0x3B5, v4 - v3 ~ +0x7E
+    //   p[i] - v[i] ~ +0x30, +0x33, +0xBF2, +0x4E1, +0x4F3
+    for (uint64_t v0 = scan_lo + 3ULL; v0 + 4ULL <= scan_hi; ++v0) {
+        if (*(const volatile uint32_t*)v0 != vid_imm) continue;
+        if (!aob_is_cmp_imm((const volatile uint8_t*)v0)) continue;
+
+        uint64_t p0 = aob_find_cmp_near(v0 + 0x30ULL, 0x30ULL, scan_lo, scan_hi, pid_imm);
+        if (!p0) continue;
+
+        uint64_t v1 = aob_find_cmp_near(v0 + 0x870ULL, 0x200ULL, scan_lo, scan_hi, vid_imm);
+        if (!v1 || v1 == v0) continue;
+        uint64_t p1 = aob_find_cmp_near(v1 + 0x33ULL, 0x30ULL, scan_lo, scan_hi, pid_imm);
+        if (!p1 || p1 == p0) continue;
+
+        uint64_t v2 = aob_find_cmp_near(v0 + 0x4632ULL, 0x600ULL, scan_lo, scan_hi, vid_imm);
+        if (!v2 || v2 == v1) continue;
+        uint64_t p2 = aob_find_cmp_near(v2 + 0xBF2ULL, 0x300ULL, scan_lo, scan_hi, pid_imm);
+        if (!p2 || p2 == p1 || p2 == p0) continue;
+
+        uint64_t v3 = aob_find_cmp_near(v2 + 0x3B5ULL, 0x200ULL, scan_lo, scan_hi, vid_imm);
+        if (!v3 || v3 == v2) continue;
+        uint64_t p3 = aob_find_cmp_near(v3 + 0x4E1ULL, 0x300ULL, scan_lo, scan_hi, pid_imm);
+        if (!p3 || p3 == p2 || p3 == p1 || p3 == p0) continue;
+
+        uint64_t v4 = aob_find_cmp_near(v3 + 0x7EULL, 0x100ULL, scan_lo, scan_hi, vid_imm);
+        if (!v4 || v4 == v3) continue;
+        uint64_t p4 = aob_find_cmp_near(v4 + 0x4F3ULL, 0x300ULL, scan_lo, scan_hi, pid_imm);
+        if (!p4 || p4 == p3 || p4 == p2 || p4 == p1 || p4 == p0) continue;
+
+        out_offsets[0] = (uint32_t)(v0 - kbase);
+        out_offsets[1] = (uint32_t)(p0 - kbase);
+        out_offsets[2] = (uint32_t)(v1 - kbase);
+        out_offsets[3] = (uint32_t)(p1 - kbase);
+        out_offsets[4] = (uint32_t)(v2 - kbase);
+        out_offsets[5] = (uint32_t)(p2 - kbase);
+        out_offsets[6] = (uint32_t)(v3 - kbase);
+        out_offsets[7] = (uint32_t)(p3 - kbase);
+        out_offsets[8] = (uint32_t)(v4 - kbase);
+        out_offsets[9] = (uint32_t)(p4 - kbase);
+        return true;
+    }
+    return false;
+}
+
 RING0_FN static int patch_allowlist(void* thread, struct PatchArgs* args) {
     (void)thread;
-    uint32_t low, high;
-    __asm__ volatile("rdmsr" : "=a"(low), "=d"(high) : "c"(0xC0000082));
-    uint64_t base = (((uint64_t)high << 32) | low) - 0x1C0;
-
-    if ((base >> 48) != 0xFFFF || (base & 0x3FFF) || !args || !args->request) {
-        return 22; // EINVAL
-    }
-
+    if (!args || !args->request) return 22;
     struct PatchRequest* req = args->request;
+
     int restore = req->restore;
     if (restore != 0 && restore != 1) return 22;
 
-    // Defense-in-depth: Never touch kernel memory or execute AOB scans on firmwares older than 9.00
-    if (req->fw_version < 0x0900) {
-        req->detail_code = 0x0505;
-        return 22; // EINVAL
+    KernelLayout kl;
+    if (!kernel_get_layout(&kl)) {
+        req->detail_code = -1;
+        return 22;
     }
 
-    uint32_t lock_off = 0;
-    uint32_t unlock_off = 0;
-    uint32_t active_offsets[12];
-    uint32_t total_offsets = 10;
+    uint32_t active_offsets[ALLOWLIST_PAIRS * 2];
+    if (req->use_cached) {
+        for (unsigned i = 0; i < ALLOWLIST_PAIRS * 2; ++i) {
+            active_offsets[i] = req->offsets[i];
+        }
+    } else {
+        uint64_t bt_anchor = 0;
+        if (!kernel_find_cdevsw(&kl, "bt", NULL, &bt_anchor)) {
+            req->detail_code = -2;
+            return 45;
+        }
+        uint64_t scan_lo = 0, scan_hi = 0;
+        kernel_make_rx_window(&kl, bt_anchor, 0x20000ULL, 0x20000ULL, &scan_lo, &scan_hi);
 
-    // Path 1: Verified Static Table (FW 12.50)
-    if (req->fw_version == 0x1250) {
-        if (*(volatile uint64_t*)(base + 0x5B6D00) != 0x56415741E5894855UL) {
-            req->detail_code = 0x1250;
-            return 22;
+        bool found = aob_match_allowlist_cluster(kl.kbase, scan_lo, scan_hi,
+                                                 0x0000044FU, 0x00001000U, active_offsets);
+        if (!found) {
+            // Also accept already-patched bytes so hot-redeploy and clean restore work without rebooting
+            found = aob_match_allowlist_cluster(kl.kbase, scan_lo, scan_hi,
+                                                0x0000054CU, 0x00000CE6U, active_offsets);
         }
-        lock_off = 0x5A6B80;
-        unlock_off = 0x5A6C00;
-        const uint32_t static_1250[10] = {
-            0x5B0DA6, 0x5B0DD6, 0x5B1616, 0x5B1649, 0x5B53D8,
-            0x5B5FCA, 0x5B578D, 0x5B5C6E, 0x5B580B, 0x5B5CFE
-        };
-        for (int i = 0; i < 10; ++i) active_offsets[i] = static_1250[i];
-        total_offsets = 10;
-        req->is_dynamic = 0;
-        req->pair_count = 5;
-    }
-    // Path 2: Verified Static Table (FW 11.00)
-    else if (req->fw_version == 0x1100) {
-        uint32_t v = *(volatile uint32_t*)(base + 0x5A4206);
-        if (v != 0x0000044FUL && v != 0x0000054CUL) {
-            req->detail_code = 0x1100;
-            return 22;
+        if (!found) {
+            req->detail_code = -3;
+            return 45;
         }
-        lock_off = 0;
-        unlock_off = 0;
-        const uint32_t static_1100[10] = {
-            0x5A4206, 0x5A4236, // Pair 0 (diff +0x30)
-            0x5A4A76, 0x5A4AA9, // Pair 1 (diff +0x33)
-            0x5A8838, 0x5A942A, // Pair 2 (diff +0xBF2)
-            0x5A8BED, 0x5A90CE, // Pair 3 (diff +0x4E1)
-            0x5A8C6B, 0x5A915E  // Pair 4 (diff +0x4F3)
-        };
-        for (int i = 0; i < 10; ++i) active_offsets[i] = static_1100[i];
-        total_offsets = 10;
-        req->is_dynamic = 0;
-        req->pair_count = 5;
-    }
-    // Path 3: Verified Static Table (FW 9.00)
-    else if (req->fw_version == 0x0900) {
-        uint32_t v = *(volatile uint32_t*)(base + 0x5A5E56);
-        if (v != 0x0000044FUL && v != 0x0000054CUL) {
-            req->detail_code = 0x0900;
-            return 22;
-        }
-        lock_off = 0;
-        unlock_off = 0;
-        const uint32_t static_0900[10] = {
-            0x5A5E56, 0x5A5E86, // Pair 0 (diff +0x30)
-            0x5A66C6, 0x5A66F9, // Pair 1 (diff +0x33)
-            0x5AA498, 0x5AB08A, // Pair 2 (diff +0xBF2)
-            0x5AA84D, 0x5AAD2E, // Pair 3 (diff +0x4E1)
-            0x5AA8CB, 0x5AADBE  // Pair 4 (diff +0x4F3)
-        };
-        for (int i = 0; i < 10; ++i) active_offsets[i] = static_0900[i];
-        total_offsets = 10;
-        req->is_dynamic = 0;
-        req->pair_count = 5;
-    }
-    // Path 4: Verified Static Table (FW 13.52)
-    else if (req->fw_version == 0x1352) {
-        uint32_t v = *(volatile uint32_t*)(base + 0x5B1616);
-        if (v != 0x0000044FUL && v != 0x0000054CUL) {
-            req->detail_code = 0x1352;
-            return 22;
-        }
-        lock_off = 0;
-        unlock_off = 0;
-        const uint32_t static_1352[12] = {
-            0x59C869, 0x59C8C0,
-            0x5B1616, 0x5B1646,
-            0x5B1E86, 0x5B1EB9,
-            0x5B5C48, 0x5B64DE,
-            0x5B5FFD, 0x5B656E,
-            0x5B607B, 0x5B348A
-        };
-        for (int i = 0; i < 12; ++i) active_offsets[i] = static_1352[i];
-        total_offsets = 12;
-        req->is_dynamic = 0;
-        req->pair_count = 6;
-    }
-    // Path 3: Safe Contextual AOB Scanner for unlisted firmwares (11.00, 9.00, 10.xx, etc.)
-    else {
-        // Path 2: Safe Contextual AOB Scanner for unlisted firmwares (13.52, 9.00, etc.)
-        if (restore && s_dyn_offsets_valid) {
-            total_offsets = s_dyn_offsets_count;
-            for (uint32_t i = 0; i < total_offsets; ++i) active_offsets[i] = s_dyn_offsets[i];
-            req->is_dynamic = 1;
-            req->pair_count = total_offsets / 2;
-        } else {
-            uint32_t pair_count = 0;
-            int aob_rc = aob_find_allowlist_offsets(base, active_offsets, &pair_count, &lock_off, &unlock_off, req);
-            req->detail_code = aob_rc;
-            if (aob_rc != 0) {
-                return 45; // Safe abort: no memory touched, fallback cleanly to USB
-            }
-            total_offsets = pair_count * 2;
-            for (uint32_t i = 0; i < total_offsets; ++i) s_dyn_offsets[i] = active_offsets[i];
-            s_dyn_offsets_count = total_offsets;
-            s_dyn_offsets_valid = true;
-            req->is_dynamic = 1;
-            req->pair_count = pair_count;
+        for (unsigned i = 0; i < ALLOWLIST_PAIRS * 2; ++i) {
+            req->offsets[i] = active_offsets[i];
         }
     }
 
-    for (uint32_t i = 0; i < total_offsets; ++i) req->discovered_offsets[i] = active_offsets[i];
-    req->discovered_lock = lock_off;
-    req->discovered_unlock = unlock_off;
-
-    int (*lock)(void) = lock_off ? (void*)(base + lock_off) : NULL;
-    int (*unlock)(int) = unlock_off ? (void*)(base + unlock_off) : NULL;
-
-    if (lock) {
-        int rc = lock();
-        if (rc) return rc;
-    }
+    req->pair_count = ALLOWLIST_PAIRS;
 
     unsigned original_count = 0, patched_count = 0;
-    for (unsigned i = 0; i < total_offsets; ++i) {
-        uint32_t old_value = (i & 1) ? 0x1000 : 0x044F;
-        uint32_t new_value = (i & 1) ? 0x0CE6 : 0x054C;
-        uint32_t current = *(volatile uint32_t*)(base + active_offsets[i]);
-        if (current == old_value) ++original_count;
+    for (unsigned i = 0; i < ALLOWLIST_PAIRS * 2; ++i) {
+        uint64_t addr = kl.kbase + active_offsets[i];
+        if (!kernel_in_range(addr, kl.rx_lo, kl.rx_hi - 4ULL)) {
+            req->detail_code = 0x180 + (int)i;
+            return 22;
+        }
+        uint32_t old_value = (i & 1U) ? 0x1000U : 0x044FU;
+        uint32_t new_value = (i & 1U) ? 0x0CE6U : 0x054CU;
+        uint32_t current = *(const volatile uint32_t*)addr;
+        if (current == old_value)      ++original_count;
         else if (current == new_value) ++patched_count;
         else {
-            if (unlock) unlock(0);
+            req->detail_code = 0x100 + (int)i;
             return 0x100 + (int)i;
         }
     }
 
     if (original_count && patched_count) {
-        if (unlock) unlock(0);
+        req->detail_code = 0x200 + (int)original_count;
         return 0x200 + (int)original_count;
     }
 
-    if ((!restore && patched_count == total_offsets) || (restore && original_count == total_offsets)) {
-        if (unlock) unlock(0);
+    if ((!restore && patched_count == ALLOWLIST_PAIRS * 2) ||
+        (restore && original_count == ALLOWLIST_PAIRS * 2)) {
+        req->detail_code = 0;
         return 0;
     }
 
     uint64_t flags, cr0;
-    __asm__ volatile("pushfq; popq %0; cli; mov %%cr0, %1" : "=r"(flags), "=r"(cr0) :: "memory");
-    uint64_t writable = cr0 & ~(1UL << 16);
-    __asm__ volatile("mov %0, %%cr0" :: "r"(writable) : "memory");
-
-    for (unsigned i = 0; i < total_offsets; ++i) {
-        uint32_t old_value = (i & 1) ? 0x1000 : 0x044F;
-        uint32_t new_value = (i & 1) ? 0x0CE6 : 0x054C;
-        *(volatile uint32_t*)(base + active_offsets[i]) = restore ? old_value : new_value;
+    kernel_wp_begin(&flags, &cr0);
+    for (unsigned i = 0; i < ALLOWLIST_PAIRS * 2; ++i) {
+        uint32_t old_value = (i & 1U) ? 0x1000U : 0x044FU;
+        uint32_t new_value = (i & 1U) ? 0x0CE6U : 0x054CU;
+        *(volatile uint32_t*)(kl.kbase + active_offsets[i]) = restore ? old_value : new_value;
     }
+    kernel_wp_end(flags, cr0);
 
-    __asm__ volatile("mov %0, %%cr0; pushq %1; popfq" :: "r"(cr0), "r"(flags) : "memory", "cc");
-    if (unlock) unlock(0);
+    req->detail_code = 0;
     return 0;
 }
 
-static int apply_kernel_allowlist_patch(int restore, uint32_t fw_version) {
+static int apply_kernel_allowlist_patch(int restore) {
     struct PatchRequest req;
     memset(&req, 0, sizeof(req));
     req.restore = restore;
-    req.fw_version = fw_version;
-
-    long ret = daemon_syscall(SYS_KEXEC, (long)patch_allowlist, (long)&req, 0);
-    daemon_log(LOG_LEVEL_INFO, "DualSense BT Kernel Allowlist Patch (restore=%d, fw=0x%04X, dynamic=%d, detail=0x%X) = %ld",
-               restore, fw_version, req.is_dynamic, req.detail_code, ret);
-
-    if (req.n_vid_found > 0) {
-        daemon_log(LOG_LEVEL_INFO, "[FW 0x%04X] AOB Scan detected %u VIDs and %u PIDs:", fw_version, req.n_vid_found, req.n_pid_found);
-        for (uint32_t i = 0; i < req.n_vid_found && i < 8; ++i) {
-            daemon_log(LOG_LEVEL_INFO, "  VID[%u] = 0x%06X", i, req.discovered_vids[i]);
-        }
-        for (uint32_t i = 0; i < req.n_pid_found && i < 8; ++i) {
-            daemon_log(LOG_LEVEL_INFO, "  PID[%u] = 0x%06X", i, req.discovered_pids[i]);
-        }
+    if (s_allowlist_cached) {
+        req.use_cached = 1;
+        memcpy(req.offsets, s_allowlist_offsets, sizeof(s_allowlist_offsets));
     }
 
-    if (ret == 0 && req.is_dynamic && !restore) {
-        daemon_log(LOG_LEVEL_INFO, "[FW 0x%04X] Successfully paired and patched %u Pairs (%u Offsets) for DualSense Wireless Pairing:",
-                   fw_version, req.pair_count, req.pair_count * 2);
-        for (uint32_t i = 0; i < req.pair_count; ++i) {
-            daemon_log(LOG_LEVEL_INFO, "  Pair[%u]: VID=0x%06X, PID=0x%06X",
-                       i, req.discovered_offsets[2 * i], req.discovered_offsets[2 * i + 1]);
+    long ret = daemon_syscall(SYS_KEXEC, (long)patch_allowlist, (long)&req, 0);
+    daemon_log(LOG_LEVEL_INFO, "DualSense BT Kernel Allowlist Patch (restore=%d, pairs=%u, detail=%d) = %ld",
+               restore, req.pair_count, req.detail_code, ret);
+
+    if (ret == 0 && !s_allowlist_cached && req.pair_count == ALLOWLIST_PAIRS) {
+        memcpy(s_allowlist_offsets, req.offsets, sizeof(s_allowlist_offsets));
+        s_allowlist_cached = true;
+        if (!restore) {
+            for (unsigned i = 0; i < ALLOWLIST_PAIRS; ++i) {
+                daemon_log(LOG_LEVEL_INFO, "  allowlist[%u]: VID=+0x%06X PID=+0x%06X",
+                           i, req.offsets[2 * i], req.offsets[2 * i + 1]);
+            }
         }
-        daemon_log(LOG_LEVEL_INFO, "  Lock/Unlock: lock=0x%06X, unlock=0x%06X",
-                   req.discovered_lock, req.discovered_unlock);
     }
     return (int)ret;
 }
 
 // -------------------------------------------------------------
-// Output Report Capacity Patch (Universal Link Capacity)
+// Output Report Capacity & Link Tuning (Deterministic Kernel Symbol Resolution)
 // -------------------------------------------------------------
-// In Orbis OS bthid, the Thrustmaster 044F:1000 allowlist entry initializes the per-link
-// output and input report capacity (link + 0x1574) to 22 bytes.
-// Raising *capacity to 78 bytes allows extended 78-byte 0x31 input and output reports.
-// If capacity cannot be patched on unmapped firmwares, the controller remains safely
-// in 10-byte 0x01 report mode where it operates cleanly without exceeding 22 bytes.
+// In Orbis OS bthid, the Thrustmaster 044F:1000 allowlist entry initializes per-link
+// report capacity (link + 0x1574) to 22 bytes. Raising *capacity to 547 bytes enables
+// 78-byte 0x31 input/output reports and 547-byte 0x39 headphone audio packets.
 
 typedef struct {
     bool     resolved;
     uint64_t kbase;
+    uint64_t bt_anchor;     // /dev/bt cdevsw in-.text anchor
+    uint64_t send_hit;      // bt_hid_send_report 0x802F3709 check
+    uint64_t l2cap_fn;      // bt_l2cap_send
     uint64_t g_bt_ctx_ptr;  // address of global SceBtDriver context pointer (&g_bt_ctx)
     uint64_t lock_fn;       // bt_sdio_lock
     uint64_t unlock_fn;     // bt_sdio_unlock
     uint64_t cmd_fn;        // SceBtDriver HCI command sender
     uint64_t fmt22_str;     // "22\0" format string in .rodata
-    uint32_t ctx_votes;     // number of independent SceBtDriver anchors matching g_bt_ctx_ptr
+    uint32_t ctx_src;       // 1 = bt_l2cap_send call chain, 2 = direct bt_l2cap_send scan
 } BtKernelSyms;
 
 static BtKernelSyms s_bt_syms;
 
 struct BtResolveRequest {
     BtKernelSyms syms;
-    uint32_t     runner_up;
     int          rc;
 };
 
@@ -935,169 +729,140 @@ struct CapacityArgs {
     struct CapacityRequest* request;
 };
 
-// Helpers: locate SceBtDriver's g_bt_ctx, bt_sdio_lock/unlock, HCI cmd_fn, `"22"` format string, and link entry
-RING0_FN static uint64_t bt_find_ro_str(uint64_t ro_lo, uint64_t ro_hi, const char* needle) {
-    if (!ro_lo || ro_hi <= ro_lo) return 0;
-    uint64_t nlen = 0;
-    while (needle[nlen]) nlen++;
-    nlen++; // include NUL
+RING0_FN static bool bt_is_fn_prologue(uint64_t addr, uint64_t lo, uint64_t hi) {
+    return addr >= lo && addr + 4ULL <= hi &&
+           (addr & 0xFULL) == 0 &&
+           *(const volatile uint32_t*)addr == 0xE5894855U; // push rbp; mov rsp, rbp
+}
 
-    uint64_t len = ro_hi - ro_lo;
-    if (len < nlen) return 0;
-    const volatile uint8_t* p = (const volatile uint8_t*)ro_lo;
-    for (uint64_t k = 0; k + nlen <= len; ++k) {
-        if (p[k] != (uint8_t)needle[0]) continue;
-        bool eq = true;
-        for (uint64_t j = 1; j < nlen; ++j) {
-            if (p[k + j] != (uint8_t)needle[j]) { eq = false; break; }
-        }
-        if (eq) return ro_lo + k;
+RING0_FN static uint64_t bt_find_prologue_back(uint64_t addr, uint64_t max_back, uint64_t lo, uint64_t hi) {
+    for (uint64_t d = 0; d <= max_back && addr >= lo + d; ++d) {
+        uint64_t p = addr - d;
+        if (bt_is_fn_prologue(p, lo, hi)) return p;
     }
     return 0;
 }
 
-RING0_FN static uint64_t bt_find_lock_wrapper(uint64_t bt_lo, uint64_t bt_hi,
-                                              uint64_t ro_lo, uint64_t ro_hi, const char* name) {
-    uint64_t str = bt_find_ro_str(ro_lo, ro_hi, name);
+RING0_FN static uint64_t bt_find_lock_wrapper(const KernelLayout* kl, uint64_t bt_lo, uint64_t bt_hi,
+                                              const char* name) {
+    uint64_t str = kernel_find_ro_str(kl, name);
     if (!str) return 0;
+
     uint64_t ref = 0;
-    for (uint64_t a = bt_lo + 1; a + 6 <= bt_hi; ++a) {
+    for (uint64_t a = bt_lo + 1ULL; a + 6ULL <= bt_hi; ++a) {
         const volatile uint8_t* p = (const volatile uint8_t*)a;
         if (p[0] != 0x8D || (p[1] & 0xC7) != 0x05) continue;
         if ((p[-1] & 0xF0) != 0x40) continue;
         int32_t disp = *(const volatile int32_t*)(a + 2);
-        if (a + 6 + (uint64_t)(int64_t)disp == str) { ref = a - 1; break; }
+        if (a + 6ULL + (uint64_t)(int64_t)disp == str) { ref = a - 1ULL; break; }
     }
     if (!ref) return 0;
 
-    uint64_t helper = 0;
-    for (uint64_t d = 0; d <= 0x80ULL && ref >= bt_lo + d; ++d) {
-        uint64_t p = ref - d;
-        if (*(const volatile uint32_t*)p == 0xE5894855U && ((p & 0xFULL) == 0)) {
-            helper = p;
-            break;
-        }
-    }
+    uint64_t helper = bt_find_prologue_back(ref, 0xA0ULL, bt_lo, bt_hi);
     if (!helper) return 0;
 
-    uint64_t wstart = (helper > bt_lo + 0x60ULL) ? (helper - 0x60ULL) : bt_lo;
-    for (uint64_t a = wstart; a + 5 <= helper; ++a) {
+    // Look both before and after helper for its thin wrapper calling helper
+    uint64_t wlo = (helper > bt_lo + 0x100ULL) ? (helper - 0x100ULL) : bt_lo;
+    uint64_t whi = (helper + 0x100ULL < bt_hi) ? (helper + 0x100ULL) : bt_hi;
+    for (uint64_t a = wlo; a + 5ULL <= whi; ++a) {
+        if (a >= helper && a < helper + 0x20ULL) continue;
         if (*(const volatile uint8_t*)a != 0xE8) continue;
         int32_t disp = *(const volatile int32_t*)(a + 1);
-        if (a + 5 + (uint64_t)(int64_t)disp == helper) {
-            for (uint64_t d = 0; d <= 0x20ULL && a >= wstart + d; ++d) {
-                uint64_t p = a - d;
-                if (*(const volatile uint32_t*)p == 0xE5894855U && ((p & 0xFULL) == 0)) return p;
+        if (a + 5ULL + (uint64_t)(int64_t)disp == helper) {
+            uint64_t wrap = bt_find_prologue_back(a, 0x30ULL, bt_lo, bt_hi);
+            if (wrap && wrap != helper) return wrap;
+        }
+    }
+    return 0;
+}
+
+RING0_FN static uint64_t bt_extract_ctx_before_loop(const KernelLayout* kl, uint64_t loop_hit) {
+    if (!kl || loop_hit < kl->rx_lo + 0x60ULL) return 0;
+    // Walk backward from closest to loop_hit so we grab the exact `lea/mov g_bt_ctx(%rip)`
+    for (uint64_t d = 7ULL; d <= 0x60ULL; ++d) {
+        uint64_t a = loop_hit - d;
+        const volatile uint8_t* p = (const volatile uint8_t*)a;
+        if ((p[0] != 0x48 && p[0] != 0x4C) || (p[1] != 0x8B && p[1] != 0x8D) || (p[2] & 0xC7) != 0x05) {
+            continue;
+        }
+        int32_t disp = *(const volatile int32_t*)(a + 3);
+        uint64_t cand = (a + 7ULL) + (uint64_t)(int64_t)disp;
+        if (cand >= kl->rw_lo && cand + 8ULL <= kl->rw_hi && (cand & 7ULL) == 0) {
+            uint64_t val = *(const volatile uint64_t*)cand;
+            if (kernel_is_ptr(val)) {
+                return cand;
             }
         }
     }
     return 0;
 }
 
-RING0_FN static int find_bt_cmd_fn(uint64_t bt_lo, uint64_t bt_hi,
-                                   uint64_t* out_cmd, uint64_t* out_fmt22, uint64_t* out_chit) {
-    // 1. Find `mov $0x802f0b02, %r13d` (41 bd 02 0b 2f 80) inside cmd_fn
-    uint64_t err_hit = 0;
-    for (uint64_t a = bt_lo; a + 6 <= bt_hi; ++a) {
-        const volatile uint8_t* p = (const volatile uint8_t*)a;
-        if (p[0] == 0x41 && p[1] == 0xbd && p[2] == 0x02 &&
-            p[3] == 0x0b && p[4] == 0x2f && p[5] == 0x80) {
-            err_hit = a;
-            break;
+RING0_FN static uint64_t bt_find_ctx_in_l2cap_fn(const KernelLayout* kl, uint64_t l2cap_fn, uint64_t bt_hi) {
+    uint64_t end = l2cap_fn + 0x120ULL;
+    if (end > bt_hi) end = bt_hi;
+    // Inside bt_l2cap_send, the link-table handle search loads 0x42F2 (0x42A8+0x4A) and strides by 0x1588
+    for (uint64_t a = l2cap_fn + 0x20ULL; a + 4ULL <= end; ++a) {
+        uint32_t v = *(const volatile uint32_t*)a;
+        if (v == 0x000042F2U || v == 0x00001588U) {
+            uint64_t ctx = bt_extract_ctx_before_loop(kl, a);
+            if (ctx) return ctx;
         }
     }
-    if (!err_hit) return -1;
+    return 0;
+}
 
+RING0_FN static int find_bt_cmd_fn(const KernelLayout* kl, uint64_t bt_lo, uint64_t bt_hi,
+                                   uint64_t* out_cmd, uint64_t* out_fmt22) {
+    // 1. Register-independent lookup of `mov $0x802f0b02, r32` inside HCI cmd_fn
     uint64_t cmd_fn = 0;
-    for (uint64_t d = 0; d <= 0xE0ULL && err_hit >= bt_lo + d; ++d) {
-        uint64_t p = err_hit - d;
-        if (*(const volatile uint32_t*)p == 0xE5894855U && ((p & 0xFULL) == 0)) {
-            cmd_fn = p;
-            break;
+    for (uint64_t a = bt_lo + 2ULL; a + 4ULL <= bt_hi; ++a) {
+        const volatile uint8_t* p = (const volatile uint8_t*)a;
+        if (p[0] == 0x02 && p[1] == 0x0B && p[2] == 0x2F && p[3] == 0x80 &&
+            p[-1] >= 0xB8 && p[-1] <= 0xBF) {
+            cmd_fn = bt_find_prologue_back(a, 0x120ULL, bt_lo, bt_hi);
+            if (cmd_fn) break;
         }
     }
-    if (!cmd_fn) return -2;
+    if (!cmd_fn) return -1;
 
-    // 2. Find `mov $0x40f, %esi; mov $0x3c18, %r8d` (or swapped) and nearby `lea "22"(%rip), %rdx`
-    uint64_t c_hit = 0;
-    for (uint64_t a = bt_lo; a + 11 <= bt_hi; ++a) {
-        const volatile uint8_t* p = (const volatile uint8_t*)a;
-        bool m1 = (p[0] == 0xbe && p[1] == 0x0f && p[2] == 0x04 && p[3] == 0x00 && p[4] == 0x00 &&
-                   p[5] == 0x41 && p[6] == 0xb8 && p[7] == 0x18 && p[8] == 0x3c && p[9] == 0x00 && p[10] == 0x00);
-        bool m2 = (p[0] == 0x41 && p[1] == 0xb8 && p[2] == 0x18 && p[3] == 0x3c && p[4] == 0x00 && p[5] == 0x00 &&
-                   p[6] == 0xbe && p[7] == 0x0f && p[8] == 0x04 && p[9] == 0x00 && p[10] == 0x00);
-        if (m1 || m2) { c_hit = a; break; }
-    }
-    if (!c_hit) return -3;
-
+    // 2. Locate HCI 0x040F + 0x3C18 packet-type call site and its nearby `"22"` format string
     uint64_t fmt = 0;
-    for (uint64_t a = c_hit - 0x24ULL; a + 7 <= c_hit + 0x24ULL; ++a) {
+    for (uint64_t a = bt_lo + 0x30ULL; a + 0x38ULL <= bt_hi; ++a) {
         const volatile uint8_t* p = (const volatile uint8_t*)a;
-        if (p[0] == 0x48 && p[1] == 0x8d && p[2] == 0x15) {
-            int32_t disp = *(const volatile int32_t*)(a + 3);
-            uint64_t cand = (a + 7) + (uint64_t)(int64_t)disp;
-            if ((cand >> 48) == 0xFFFFU &&
-                *(const volatile uint8_t*)cand == '2' &&
-                *(const volatile uint8_t*)(cand + 1) == '2' &&
-                *(const volatile uint8_t*)(cand + 2) == 0) {
-                fmt = cand;
+        if (p[0] != 0xBE || p[1] != 0x0F || p[2] != 0x04 || p[3] != 0x00 || p[4] != 0x00) continue;
+
+        bool has_3c18 = false;
+        for (int d = -0x30; d <= 0x30; ++d) {
+            const volatile uint8_t* q = (const volatile uint8_t*)(a + (int64_t)d);
+            if (q[0] == 0x18 && q[1] == 0x3C && q[2] == 0x00 && q[3] == 0x00) {
+                has_3c18 = true;
                 break;
             }
         }
-    }
-    if (!fmt) return -4;
+        if (!has_3c18) continue;
 
-    *out_cmd = cmd_fn;
-    *out_fmt22 = fmt;
-    if (out_chit) *out_chit = c_hit;
-    return 0;
-}
-
-RING0_FN static uint64_t bt_find_ctx_ptr(uint64_t s_lo, uint64_t s_hi,
-                                         uint64_t rw_lo, uint64_t rw_hi,
-                                         uint32_t* out_votes, uint32_t* out_runner_up) {
-    uint64_t cands[128];
-    uint32_t total[128];
-    uint32_t nc = 0;
-    for (int i = 0; i < 128; ++i) { cands[i] = 0; total[i] = 0; }
-
-    for (uint64_t a = s_lo; a + 7 <= s_hi; ++a) {
-        const volatile uint8_t* p = (const volatile uint8_t*)a;
-        if ((p[0] == 0x48 || p[0] == 0x4C) && (p[1] == 0x8B || p[1] == 0x8D) && (p[2] & 0xC7) == 0x05) {
-            int32_t disp = *(const volatile int32_t*)(a + 3);
-            uint64_t cand = (a + 7) + (uint64_t)(int64_t)disp;
-            if (cand >= rw_lo && cand + 8 <= rw_hi && (cand & 7ULL) == 0) {
-                uint64_t val = *(const volatile uint64_t*)cand;
-                // SceBtDriver allocates its ~100 KB context struct page-aligned on the kernel heap
-                if ((val >> 48) == 0xFFFFULL && (val & 0xFFFULL) == 0) {
-                    bool found = false;
-                    for (uint32_t j = 0; j < nc; ++j) {
-                        if (cands[j] == cand) { total[j]++; found = true; break; }
-                    }
-                    if (!found && nc < 128) {
-                        cands[nc] = cand;
-                        total[nc] = 1;
-                        nc++;
-                    }
+        for (int d = -0x30; d <= 0x30; ++d) {
+            uint64_t r = a + (int64_t)d;
+            const volatile uint8_t* q = (const volatile uint8_t*)r;
+            if ((q[0] == 0x48 || q[0] == 0x4C) && q[1] == 0x8D && (q[2] & 0xC7) == 0x05) {
+                int32_t disp = *(const volatile int32_t*)(r + 3);
+                uint64_t cand = (r + 7ULL) + (uint64_t)(int64_t)disp;
+                if (kernel_in_range(cand, kl->ro_lo, kl->ro_hi - 3ULL) &&
+                    *(const volatile uint8_t*)cand == '2' &&
+                    *(const volatile uint8_t*)(cand + 1) == '2' &&
+                    *(const volatile uint8_t*)(cand + 2) == 0) {
+                    fmt = cand;
+                    break;
                 }
             }
         }
+        if (fmt) break;
     }
+    if (!fmt) return -2;
 
-    uint64_t best = 0;
-    uint32_t best_votes = 0, second_votes = 0;
-    for (uint32_t j = 0; j < nc; ++j) {
-        if (total[j] > best_votes) {
-            second_votes = best_votes;
-            best_votes   = total[j];
-            best         = cands[j];
-        } else if (total[j] > second_votes) {
-            second_votes = total[j];
-        }
-    }
-    if (out_votes)     *out_votes     = best_votes;
-    if (out_runner_up) *out_runner_up = second_votes;
-    return best;
+    *out_cmd   = cmd_fn;
+    *out_fmt22 = fmt;
+    return 0;
 }
 
 RING0_FN static int bt_resolve_kernel_syms_cb(void* thread, struct BtResolveArgs* args) {
@@ -1105,85 +870,126 @@ RING0_FN static int bt_resolve_kernel_syms_cb(void* thread, struct BtResolveArgs
     if (!args || !args->request) return 22;
     struct BtResolveRequest* req = args->request;
 
-    uint32_t low, high;
-    __asm__ volatile("rdmsr" : "=a"(low), "=d"(high) : "c"(0xC0000082));
-    uint64_t base = (((uint64_t)high << 32) | low) - 0x1C0;
-    if ((base >> 48) != 0xFFFF || (base & 0x3FFF)) { req->rc = -1; return 0; }
+    KernelLayout kl;
+    if (!kernel_get_layout(&kl)) { req->rc = -1; return 0; }
+    req->syms.kbase = kl.kbase;
 
-    uint64_t phoff = *(const volatile uint64_t*)(base + 0x20);
-    uint16_t phent = *(const volatile uint16_t*)(base + 0x36);
-    uint16_t phnum = *(const volatile uint16_t*)(base + 0x38);
-    if (phoff != 0x40 || phent != 0x38 || phnum == 0 || phnum > 32) { req->rc = -2; return 0; }
+    uint64_t bt_anchor = 0;
+    if (!kernel_find_cdevsw(&kl, "bt", NULL, &bt_anchor)) { req->rc = -2; return 0; }
+    req->syms.bt_anchor = bt_anchor;
 
-    uint64_t rx_lo = 0, rx_hi = 0, ro_lo = 0, ro_hi = 0, rw_lo = 0, rw_hi = 0;
-    for (uint16_t i = 0; i < phnum; ++i) {
-        uint64_t ph     = base + phoff + (uint64_t)i * phent;
-        uint32_t ptype  = *(const volatile uint32_t*)(ph);
-        uint32_t pflags = *(const volatile uint32_t*)(ph + 4);
-        uint64_t pva    = *(const volatile uint64_t*)(ph + 16);
-        uint64_t pfsz   = *(const volatile uint64_t*)(ph + 32);
-        uint64_t pmsz   = *(const volatile uint64_t*)(ph + 40);
-        if (ptype != 1U || pva < base || pmsz > 0x10000000ULL) continue;
-        if ((pflags & 1U) && !rx_lo) { rx_lo = pva; rx_hi = pva + pfsz; }
-        if (!(pflags & 2U)) {
-            if (!ro_lo || pva < ro_lo) ro_lo = pva;
-            if (pva + pfsz > ro_hi) ro_hi = pva + pfsz;
+    uint64_t bt_lo = 0, bt_hi = 0;
+    kernel_make_rx_window(&kl, bt_anchor, 0x30000ULL, 0x30000ULL, &bt_lo, &bt_hi);
+    if (bt_hi <= bt_lo + 0x1000ULL) { req->rc = -3; return 0; }
+
+    uint64_t send_hit = kernel_find_bt_send_anchor(&kl, bt_anchor);
+    req->syms.send_hit = send_hit;
+
+    // 1. Resolve bt_sdio_lock / bt_sdio_unlock via string wrappers, falling back to bt_hid_send_report calls
+    uint64_t lock_fn   = bt_find_lock_wrapper(&kl, bt_lo, bt_hi, "bt_sdio_lock");
+    uint64_t unlock_fn = bt_find_lock_wrapper(&kl, bt_lo, bt_hi, "bt_sdio_unlock");
+
+    if (send_hit && (!lock_fn || !unlock_fn)) {
+        uint64_t send_fn = bt_find_prologue_back(send_hit, 0x280ULL, bt_lo, bt_hi);
+        if (send_fn && !lock_fn) {
+            uint64_t lim = send_fn + 0x60ULL;
+            if (lim > send_hit) lim = send_hit;
+            for (uint64_t a = send_fn + 8ULL; a + 5ULL <= lim; ++a) {
+                if (*(const volatile uint8_t*)a != 0xE8) continue;
+                int32_t rel = *(const volatile int32_t*)(a + 1);
+                uint64_t tgt = (a + 5ULL) + (uint64_t)(int64_t)rel;
+                if (bt_is_fn_prologue(tgt, bt_lo, bt_hi)) { lock_fn = tgt; break; }
+            }
         }
-        if ((pflags & 2U)) {
-            if (!rw_lo || pva < rw_lo) rw_lo = pva;
-            if (pva + pmsz > rw_hi) rw_hi = pva + pmsz;
+        if (!unlock_fn && send_hit > bt_lo + 0x40ULL) {
+            for (uint64_t a = send_hit - 0x40ULL; a + 5ULL <= send_hit; ++a) {
+                if (*(const volatile uint8_t*)a != 0xE8) continue;
+                int32_t rel = *(const volatile int32_t*)(a + 1);
+                uint64_t tgt = (a + 5ULL) + (uint64_t)(int64_t)rel;
+                if (bt_is_fn_prologue(tgt, bt_lo, bt_hi) && tgt != lock_fn) { unlock_fn = tgt; break; }
+            }
         }
     }
-    if (!rx_lo || !ro_lo || !rw_lo) { req->rc = -3; return 0; }
 
-    uint64_t bt_lo = base + 0x560000ULL;
-    uint64_t bt_hi = base + 0x620000ULL;
-    if (bt_lo < rx_lo) bt_lo = rx_lo;
-    if (bt_hi > rx_hi) bt_hi = rx_hi;
-    if (bt_hi <= bt_lo + 0x1000ULL) { req->rc = -4; return 0; }
+    // 2. Deterministically resolve &g_bt_ctx via bt_hid_send_report -> bt_l2cap_send (zero voting heuristics)
+    uint64_t l2cap_fn = 0;
+    uint64_t ctx_ptr  = 0;
+    uint32_t ctx_src  = 0;
 
-    uint64_t lock_fn   = bt_find_lock_wrapper(bt_lo, bt_hi, ro_lo, ro_hi, "bt_sdio_lock");
-    uint64_t unlock_fn = bt_find_lock_wrapper(bt_lo, bt_hi, ro_lo, ro_hi, "bt_sdio_unlock");
-    uint64_t cmd_fn = 0, fmt22 = 0, c_hit = 0;
-    find_bt_cmd_fn(bt_lo, bt_hi, &cmd_fn, &fmt22, &c_hit);
-
-    // Scope g_bt_ctx scan tightly to SceBtDriver's own code range anchored by lock_fn / c_hit
-    uint64_t s_lo = bt_lo, s_hi = bt_hi;
-    if (lock_fn) {
-        s_lo = lock_fn;
-        s_hi = (c_hit && c_hit > lock_fn) ? (c_hit + 0x10000ULL) : (lock_fn + 0x30000ULL);
-        if (s_hi > bt_hi) s_hi = bt_hi;
+    if (send_hit) {
+        // Right after 0x802F3709 + bt_copyin, bt_hid_send_report sets 0x802F370A then calls bt_l2cap_send
+        uint64_t err0a = 0;
+        uint64_t slim = (send_hit + 0x80ULL < bt_hi) ? (send_hit + 0x80ULL) : bt_hi;
+        for (uint64_t a = send_hit + 8ULL; a + 4ULL <= slim; ++a) {
+            const volatile uint8_t* p = (const volatile uint8_t*)a;
+            if (p[0] == 0x0A && p[1] == 0x37 && p[2] == 0x2F && p[3] == 0x80) {
+                err0a = a + 4ULL;
+                break;
+            }
+        }
+        if (err0a) {
+            uint64_t clim = (err0a + 0x60ULL < bt_hi) ? (err0a + 0x60ULL) : bt_hi;
+            for (uint64_t a = err0a; a + 5ULL <= clim; ++a) {
+                if (*(const volatile uint8_t*)a != 0xE8) continue;
+                int32_t rel = *(const volatile int32_t*)(a + 1);
+                uint64_t tgt = (a + 5ULL) + (uint64_t)(int64_t)rel;
+                if (bt_is_fn_prologue(tgt, bt_lo, bt_hi)) {
+                    l2cap_fn = tgt;
+                    break;
+                }
+            }
+        }
+        if (l2cap_fn) {
+            ctx_ptr = bt_find_ctx_in_l2cap_fn(&kl, l2cap_fn, bt_hi);
+            if (ctx_ptr) ctx_src = 1;
+        }
     }
 
-    uint32_t ctx_votes = 0, runner_up = 0;
-    uint64_t ctx_ptr = bt_find_ctx_ptr(s_lo, s_hi, rw_lo, rw_hi, &ctx_votes, &runner_up);
-    if (ctx_votes < 16 || ctx_votes <= runner_up) {
-        ctx_ptr = 0;
+    // Fallback: locate bt_l2cap_send's unique 0x42F2 + 0x1588 link-handle loop directly in SceBtDriver
+    if (!ctx_ptr) {
+        for (uint64_t a = bt_lo + 0x60ULL; a + 0x44ULL <= bt_hi; ++a) {
+            if (*(const volatile uint32_t*)a != 0x000042F2U) continue;
+            bool has_stride = false;
+            for (uint64_t k = 4ULL; k <= 0x40ULL; ++k) {
+                if (*(const volatile uint32_t*)(a + k) == 0x00001588U) { has_stride = true; break; }
+            }
+            if (!has_stride) continue;
+            uint64_t cand = bt_extract_ctx_before_loop(&kl, a);
+            if (cand) {
+                ctx_ptr  = cand;
+                ctx_src  = 2;
+                if (!l2cap_fn) l2cap_fn = bt_find_prologue_back(a, 0xC0ULL, bt_lo, bt_hi);
+                break;
+            }
+        }
     }
 
-    req->syms.kbase        = base;
+    // 3. Resolve HCI cmd_fn + `"22"` format string for active-audio link tuning
+    uint64_t cmd_fn = 0, fmt22 = 0;
+    find_bt_cmd_fn(&kl, bt_lo, bt_hi, &cmd_fn, &fmt22);
+
+    req->syms.l2cap_fn     = l2cap_fn;
     req->syms.g_bt_ctx_ptr = ctx_ptr;
     req->syms.lock_fn      = lock_fn;
     req->syms.unlock_fn    = unlock_fn;
     req->syms.cmd_fn       = cmd_fn;
     req->syms.fmt22_str    = fmt22;
-    req->syms.ctx_votes    = ctx_votes;
+    req->syms.ctx_src      = ctx_src;
     req->syms.resolved     = (ctx_ptr != 0);
-    req->runner_up         = runner_up;
-    req->rc = (ctx_ptr != 0) ? 0 : -5;
+    req->rc = (ctx_ptr != 0) ? 0 : -4;
     return 0;
 }
 
 RING0_FN static uint8_t* bt_find_link_entry(uint64_t g_bt_ctx_ptr, uint64_t mac, uint8_t** out_ctx) {
-    if (!g_bt_ctx_ptr || (g_bt_ctx_ptr >> 48) != 0xFFFFULL) return NULL;
+    if (!g_bt_ctx_ptr || !kernel_is_ptr(g_bt_ctx_ptr)) return NULL;
     uint8_t* ctx = *(void* const volatile*)g_bt_ctx_ptr;
-    if (!ctx || ((uint64_t)ctx >> 48) != 0xFFFFULL) return NULL;
+    if (!ctx || !kernel_is_ptr((uint64_t)ctx)) return NULL;
 
     for (uint32_t offset = 0x42A8U; offset < 0x185A0U; offset += 0x1588U) {
         uint8_t* link = ctx + offset;
         if (*(const volatile uint64_t*)(link + 0x30) != mac) continue;
         uint8_t* device = *(void* const volatile*)(link + 0x638);
-        if (!device || ((uint64_t)device >> 48) != 0xFFFFULL ||
+        if (!device || !kernel_is_ptr((uint64_t)device) ||
             *(const volatile uint16_t*)(device + 0x28) != 0x054CU ||
             (*(const volatile uint16_t*)(device + 0x2A) != 0x0CE6U &&
              *(const volatile uint16_t*)(device + 0x2A) != 0x0DF2U)) {
@@ -1197,10 +1003,7 @@ RING0_FN static uint8_t* bt_find_link_entry(uint64_t g_bt_ctx_ptr, uint64_t mac,
 
 RING0_FN static int controller_capacity(void* thread, struct CapacityArgs* args) {
     (void)thread;
-    uint32_t low, high;
-    __asm__ volatile("rdmsr" : "=a"(low), "=d"(high) : "c"(0xC0000082));
-    uint64_t base = (((uint64_t)high << 32) | low) - 0x1C0;
-    if ((base >> 48) != 0xFFFF || (base & 0x3FFF) || !args || !args->request) return 22;
+    if (!args || !args->request) return 22;
 
     struct CapacityRequest* r = args->request;
     if (!r->address || (r->address >> 48) || r->restore > 1 || !r->syms.g_bt_ctx_ptr) return 22;
@@ -1317,20 +1120,32 @@ static void bt_resolve_kernel_syms_once(void) {
     struct BtResolveRequest req;
     memset(&req, 0, sizeof(req));
     long rc = daemon_syscall(SYS_KEXEC, (long)bt_resolve_kernel_syms_cb, (long)&req, 0);
+    uint64_t b = req.syms.kbase;
     if (rc == 0 && req.rc == 0 && req.syms.resolved) {
         s_bt_syms = req.syms;
-        uint64_t b = s_bt_syms.kbase;
         daemon_log(LOG_LEVEL_INFO,
-                   "DualSense BT: kernel syms resolved (ctx=+0x%llX[%u vs %u] lock=+0x%llX unlock=+0x%llX cmd=+0x%llX fmt22=+0x%llX)",
-                   (unsigned long long)(s_bt_syms.g_bt_ctx_ptr - b),
-                   s_bt_syms.ctx_votes, req.runner_up,
-                   (unsigned long long)(s_bt_syms.lock_fn   ? s_bt_syms.lock_fn   - b : 0),
-                   (unsigned long long)(s_bt_syms.unlock_fn ? s_bt_syms.unlock_fn - b : 0),
-                   (unsigned long long)(s_bt_syms.cmd_fn    ? s_bt_syms.cmd_fn    - b : 0),
-                   (unsigned long long)(s_bt_syms.fmt22_str ? s_bt_syms.fmt22_str - b : 0));
+                   "DualSense BT: kernel syms resolved (src=%u bt=+0x%llX send=+0x%llX l2cap=+0x%llX ctx=+0x%llX lock=+0x%llX unlock=+0x%llX cmd=+0x%llX fmt22=+0x%llX)",
+                   s_bt_syms.ctx_src,
+                   (unsigned long long)(s_bt_syms.bt_anchor    ? s_bt_syms.bt_anchor    - b : 0),
+                   (unsigned long long)(s_bt_syms.send_hit     ? s_bt_syms.send_hit     - b : 0),
+                   (unsigned long long)(s_bt_syms.l2cap_fn     ? s_bt_syms.l2cap_fn     - b : 0),
+                   (unsigned long long)(s_bt_syms.g_bt_ctx_ptr ? s_bt_syms.g_bt_ctx_ptr - b : 0),
+                   (unsigned long long)(s_bt_syms.lock_fn      ? s_bt_syms.lock_fn      - b : 0),
+                   (unsigned long long)(s_bt_syms.unlock_fn    ? s_bt_syms.unlock_fn    - b : 0),
+                   (unsigned long long)(s_bt_syms.cmd_fn       ? s_bt_syms.cmd_fn       - b : 0),
+                   (unsigned long long)(s_bt_syms.fmt22_str    ? s_bt_syms.fmt22_str    - b : 0));
     } else {
-        daemon_log(LOG_LEVEL_WARN, "DualSense BT: kernel sym resolve failed (ret=%ld rc=%d votes=%u runner_up=%u)",
-                   rc, req.rc, req.syms.ctx_votes, req.runner_up);
+        daemon_log(LOG_LEVEL_WARN,
+                   "DualSense BT: kernel sym resolve failed (ret=%ld rc=%d bt=+0x%llX send=+0x%llX l2cap=+0x%llX ctx=+0x%llX lock=+0x%llX unlock=+0x%llX cmd=+0x%llX fmt22=+0x%llX)",
+                   rc, req.rc,
+                   (unsigned long long)(req.syms.bt_anchor    && b ? req.syms.bt_anchor    - b : 0),
+                   (unsigned long long)(req.syms.send_hit     && b ? req.syms.send_hit     - b : 0),
+                   (unsigned long long)(req.syms.l2cap_fn     && b ? req.syms.l2cap_fn     - b : 0),
+                   (unsigned long long)(req.syms.g_bt_ctx_ptr && b ? req.syms.g_bt_ctx_ptr - b : 0),
+                   (unsigned long long)(req.syms.lock_fn      && b ? req.syms.lock_fn      - b : 0),
+                   (unsigned long long)(req.syms.unlock_fn    && b ? req.syms.unlock_fn    - b : 0),
+                   (unsigned long long)(req.syms.cmd_fn       && b ? req.syms.cmd_fn       - b : 0),
+                   (unsigned long long)(req.syms.fmt22_str    && b ? req.syms.fmt22_str    - b : 0));
     }
 }
 
@@ -2044,7 +1859,7 @@ int bt_driver_init(void) {
             s_current_fw_bcd = (sw_info.version >> 16);
         }
     } else {
-        daemon_log(LOG_LEVEL_WARN, "DualSense BT: sceKernelGetSystemSwVersion unresolved, defaulting to FW 0x1250 / dynamic.");
+        daemon_log(LOG_LEVEL_WARN, "DualSense BT: sceKernelGetSystemSwVersion unresolved, proceeding with dynamic resolution.");
     }
 
     // FW Guard: DualSense Bluetooth stack and allowlist patches require FW 9.00 - 13.52.
@@ -2133,8 +1948,8 @@ int bt_driver_init(void) {
         return -5;
     }
 
-    // 6. Apply temporary kernel allowlist patch (Ring 0)
-    int patch_rc = apply_kernel_allowlist_patch(0 /* patch */, s_current_fw_bcd);
+    // 6. Apply temporary kernel allowlist patch (Ring 0, firmware-agnostic dynamic scan)
+    int patch_rc = apply_kernel_allowlist_patch(0 /* patch */);
     if (patch_rc != 0) {
         daemon_log(LOG_LEVEL_WARN, "DualSense BT: Kernel allowlist patch failed or FW 0x%04X not supported (rc=%d)",
                    s_current_fw_bcd, patch_rc);
@@ -2158,7 +1973,7 @@ int bt_driver_init(void) {
     }
 
     if (s_bt_reg_count == 0 && s_bt_edge_reg_count == 0) {
-        apply_kernel_allowlist_patch(1 /* restore */, s_current_fw_bcd);
+        apply_kernel_allowlist_patch(1 /* restore */);
         daemon_sys_close(s_bt_queue);
         s_bt_queue = -1;
         daemon_sys_close(s_bt_fd);
@@ -2241,7 +2056,7 @@ void bt_driver_shutdown(void) {
         s_bt_registered = false;
     }
 
-    apply_kernel_allowlist_patch(1 /* restore */, s_current_fw_bcd);
+    apply_kernel_allowlist_patch(1 /* restore */);
 
     if (s_stop_dir_fd >= 0) {
         daemon_sys_close(s_stop_dir_fd);

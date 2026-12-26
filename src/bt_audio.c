@@ -13,6 +13,7 @@
 
 #include "bt_audio.h"
 #include "daemon_syscalls.h"
+#include "kernel.h"
 #include "log.h"
 #include <string.h>
 
@@ -37,8 +38,6 @@
 #define DS_AUDIO_MAX_FIFO    (BT_AUDIO_RING_SLOTS * BT_AUDIO_CHUNK_FRMS) // 6144 frames (128 ms)
 #define DS_AUDIO_CAP_HIGH    (6U * DS_AUDIO_FRAME_FRMS) // 6 frames (64.0 ms, Sony PS5 0x6CE9C0)
 #define DS_AUDIO_CAP_TARGET  (5U * DS_AUDIO_FRAME_FRMS) // 5 frames (53.3 ms, Sony PS5 0x6CE9C0)
-
-#define RING0_FN __attribute__((target("general-regs-only")))
 
 typedef int (*bt_d_ioctl_fn_t)(void *dev, uint64_t cmd, void *data, int fflag, void *td);
 typedef int (*bt_raw_copyin_fn_t)(const void *uaddr, void *kaddr, size_t len);
@@ -128,8 +127,47 @@ struct AudioInstallArgs {
     struct AudioInstallReq *request;
 };
 
-static inline int in_range(uint64_t addr, uint64_t lo, uint64_t hi) {
-    return addr >= lo && addr < hi;
+RING0_FN static bool find_kmem_funcs(const KernelLayout *kl, uint64_t kmap_ptr,
+                                     uint64_t *out_alloc, uint64_t *out_free) {
+    uint64_t alloc_fn = 0, free_fn = 0;
+    for (uint64_t c = kl->rx_lo; c + 24ULL <= kl->rx_hi; ++c) {
+        const volatile uint8_t *q = (const volatile uint8_t *)c;
+        if ((q[0] != 0x48 && q[0] != 0x4C) || (q[1] != 0x8D && q[1] != 0x8B) || (q[2] & 0xC7) != 0x05) continue;
+        int32_t disp = *(const volatile int32_t *)(c + 3);
+        if ((c + 7ULL) + (uint64_t)(int64_t)disp != kmap_ptr) continue;
+
+        for (int k = 7; k <= 24; ++k) {
+            if (q[k] != 0xE8) continue;
+            int32_t rel = *(const volatile int32_t *)(c + (uint64_t)k + 1ULL);
+            uint64_t ct = (c + (uint64_t)k + 5ULL) + (uint64_t)(int64_t)rel;
+            if (!kernel_in_range(ct, kl->rx_lo, kl->rx_hi - 48ULL) || *(const volatile uint8_t *)ct != 0x55) break;
+            const volatile uint8_t *f = (const volatile uint8_t *)ct;
+            if (!alloc_fn) {
+                for (int b = 12; b <= 32; ++b) {
+                    if (f[b] == 0x48 && f[b + 1] == 0x81 && f[b + 2] == 0xFE &&
+                        f[b + 3] == 0xFF && f[b + 4] == 0x7F && f[b + 5] == 0xFF && f[b + 6] == 0xFF) {
+                        if (f[4] == 0x41 && f[5] == 0x57 && f[6] == 0x41 && f[7] == 0x56) {
+                            alloc_fn = ct;
+                        }
+                        break;
+                    }
+                }
+            }
+            if (!free_fn &&
+                f[0] == 0x55 && f[1] == 0x48 && f[2] == 0x89 && f[3] == 0xE5 &&
+                f[4] == 0x48 && f[5] == 0x8D && f[6] == 0x94 && f[7] == 0x16 &&
+                f[8] == 0xFF && f[9] == 0x3F && f[10] == 0x00 && f[11] == 0x00) {
+                free_fn = ct;
+            }
+            break;
+        }
+        if (alloc_fn && free_fn) {
+            *out_alloc = alloc_fn;
+            *out_free  = free_fn;
+            return true;
+        }
+    }
+    return false;
 }
 
 RING0_FN static int kernel_audio_install(void *thread, struct AudioInstallArgs *args) {
@@ -137,170 +175,109 @@ RING0_FN static int kernel_audio_install(void *thread, struct AudioInstallArgs *
     if (!args || !args->request) return 22;
     struct AudioInstallReq *req = args->request;
 
-    uint32_t lo, hi;
-    __asm__ volatile("rdmsr" : "=a"(lo), "=d"(hi) : "c"(0xC0000082));
-    uint64_t base = (((uint64_t)hi << 32) | lo) - 0x1C0;
-    if ((base >> 48) != 0xFFFF || (base & 0x3FFF)) { req->rc = -1; return 0; }
-
-    uint64_t phoff = *(const volatile uint64_t *)(base + 0x20);
-    uint16_t phent = *(const volatile uint16_t *)(base + 0x36);
-    uint16_t phnum = *(const volatile uint16_t *)(base + 0x38);
-    if (phoff != 0x40 || phent != 0x38 || phnum == 0 || phnum > 32) { req->rc = -2; return 0; }
-
-    uint64_t rx_lo = 0, rx_hi = 0, ro_lo = 0, ro_hi = 0, rw_lo = 0, rw_hi = 0;
-    for (uint16_t i = 0; i < phnum; ++i) {
-        uint64_t ph = base + phoff + (uint64_t)i * phent;
-        uint32_t ptype  = *(const volatile uint32_t *)(ph);
-        uint32_t pflags = *(const volatile uint32_t *)(ph + 4);
-        uint64_t pva    = *(const volatile uint64_t *)(ph + 16);
-        uint64_t pfsz   = *(const volatile uint64_t *)(ph + 32);
-        if (ptype != 1U || pva < base || pfsz > 0x10000000ULL) continue;
-        if ((pflags & 1U) && !rx_lo) { rx_lo = pva; rx_hi = pva + pfsz; }
-        if (!(pflags & 2U)) {
-            if (!ro_lo || pva < ro_lo) ro_lo = pva;
-            if (pva + pfsz > ro_hi) ro_hi = pva + pfsz;
-        }
-        if ((pflags & 2U) && !rw_lo) { rw_lo = pva; rw_hi = pva + pfsz; }
-    }
-    if (!rx_lo || !rw_lo) { req->rc = -3; return 0; }
+    KernelLayout kl;
+    if (!kernel_get_layout(&kl)) { req->rc = -1; return 0; }
 
     // 1. Locate /dev/bt struct cdevsw (`d_version == 0x17122009`, `d_name == "bt"`)
-    uint64_t bt_cdevsw = 0, orig_d_ioctl = 0;
-    for (uint64_t a = rw_lo; a + 0x48 <= rw_hi; a += 8) {
-        if (*(const volatile uint32_t *)a != 0x17122009U) continue;
-        uint64_t name_ptr  = *(const volatile uint64_t *)(a + 0x08);
-        uint64_t ioctl_ptr = *(const volatile uint64_t *)(a + 0x38);
-        if (in_range(name_ptr, ro_lo, ro_hi - 4) && in_range(ioctl_ptr, rx_lo, rx_hi - 16)) {
-            const volatile char *nm = (const volatile char *)name_ptr;
-            if (nm[0] == 'b' && nm[1] == 't' && nm[2] == '\0') {
-                bt_cdevsw    = a;
-                orig_d_ioctl = ioctl_ptr;
-                break;
-            }
-        }
-    }
-    if (!bt_cdevsw || !orig_d_ioctl) { req->rc = -4; return 0; }
+    uint64_t bt_cdevsw = 0, bt_anchor = 0;
+    if (!kernel_find_cdevsw(&kl, "bt", &bt_cdevsw, &bt_anchor)) { req->rc = -4; return 0; }
 
-    // 2. Locate raw FreeBSD copyin via SceBtDriver's bt_copyin (called after 0x802F3709 check)
+    uint64_t orig_d_ioctl = *(const volatile uint64_t *)(bt_cdevsw + 0x38);
+    if (!kernel_in_range(orig_d_ioctl, kl.rx_lo, kl.rx_hi - 16ULL)) { req->rc = -4; return 0; }
+
+    // 2. Locate raw FreeBSD copyin via SceBtDriver's bt_copyin (called right after 0x802F3709 check)
     uint64_t copyin_fn = 0;
-    uint64_t bt_lo = base + 0x560000ULL;
-    uint64_t bt_hi = base + 0x620000ULL;
-    if (bt_hi > rx_hi) bt_hi = rx_hi;
-    for (uint64_t a = bt_lo; a + 64 <= bt_hi; ++a) {
-        const volatile uint8_t *p = (const volatile uint8_t *)a;
-        if (p[0] == 0x48 && p[1] == 0x63 && p[2] == 0x89 &&
-            p[3] == 0x74 && p[4] == 0x15 && p[5] == 0x00 && p[6] == 0x00 &&
-            p[7] == 0x41 && p[8] == 0xBF &&
-            p[9] == 0x09 && p[10] == 0x37 && p[11] == 0x2F && p[12] == 0x80) {
-            for (uint32_t k = 16; k < 64; ++k) {
-                if (p[k] != 0xE8) continue;
-                int32_t rel = *(const volatile int32_t *)(a + k + 1);
-                uint64_t bt_ci = (a + k + 5) + (int64_t)rel;
-                if (in_range(bt_ci, rx_lo, rx_hi - 96)) {
-                    for (uint32_t j = 32; j < 88; ++j) {
-                        const volatile uint8_t *q = (const volatile uint8_t *)(bt_ci + j);
-                        if (q[0] == 0x48 && q[1] == 0x89 && q[2] == 0xDF &&
-                            q[3] == 0x4C && q[4] == 0x89 && q[5] == 0xF6 &&
-                            q[6] == 0x4C && q[7] == 0x89 && q[8] == 0xFA &&
-                            q[9] == 0xE8) {
-                            int32_t crel = *(const volatile int32_t *)(bt_ci + j + 10);
-                            uint64_t cand = (bt_ci + j + 14) + (int64_t)crel;
-                            if (in_range(cand, rx_lo, rx_hi - 16)) copyin_fn = cand;
-                            break;
-                        }
+    uint64_t send_hit = kernel_find_bt_send_anchor(&kl, orig_d_ioctl);
+    if (send_hit) {
+        uint64_t slim = (send_hit + 64ULL < kl.rx_hi) ? (send_hit + 64ULL) : kl.rx_hi;
+        for (uint64_t a = send_hit + 8ULL; a + 5ULL <= slim; ++a) {
+            if (*(const volatile uint8_t *)a != 0xE8) continue;
+            int32_t rel = *(const volatile int32_t *)(a + 1);
+            uint64_t bt_ci = (a + 5ULL) + (uint64_t)(int64_t)rel;
+            if (!kernel_in_range(bt_ci, kl.rx_lo, kl.rx_hi - 96ULL)) break;
+            for (uint32_t j = 24; j < 92; ++j) {
+                const volatile uint8_t *q = (const volatile uint8_t *)(bt_ci + j);
+                // mov r?, rdi; mov r?, rsi; mov r?, rdx; callq copyin
+                if ((q[0] == 0x48 || q[0] == 0x4C) && q[1] == 0x89 && (q[2] & 0xC7) == 0xC7 &&
+                    (q[3] == 0x48 || q[3] == 0x4C) && q[4] == 0x89 && (q[5] & 0xC7) == 0xC6 &&
+                    (q[6] == 0x48 || q[6] == 0x4C) && q[7] == 0x89 && (q[8] & 0xC7) == 0xC2 &&
+                    q[9] == 0xE8) {
+                    int32_t crel = *(const volatile int32_t *)(bt_ci + j + 10);
+                    uint64_t cand = (bt_ci + j + 14ULL) + (uint64_t)(int64_t)crel;
+                    if (kernel_in_range(cand, kl.rx_lo, kl.rx_hi - 16ULL)) {
+                        copyin_fn = cand;
+                        break;
                     }
                 }
-                break;
             }
             break;
         }
     }
     if (!copyin_fn) { req->rc = -5; return 0; }
 
-    // 3. Locate kernel_map, kmem_alloc, kmem_free via "kmem_alloc_contig error" anchor
+    // 3. Locate kernel_map, kmem_alloc, kmem_free via "kmem_alloc_contig er" prefix anchor
     uint64_t s_kaf = 0;
     {
-        const volatile uint8_t *p = (const volatile uint8_t *)ro_lo;
-        uint64_t len = ro_hi - ro_lo;
-        for (uint64_t i = 0; i + 23 <= len; ++i) {
+        const volatile uint8_t *p = (const volatile uint8_t *)kl.ro_lo;
+        uint64_t len = kl.ro_hi - kl.ro_lo;
+        for (uint64_t i = 0; i + 20ULL <= len; ++i) {
             if (p[i]=='k' && p[i+1]=='m' && p[i+2]=='e' && p[i+3]=='m' &&
                 p[i+4]=='_' && p[i+5]=='a' && p[i+6]=='l' && p[i+7]=='l' &&
                 p[i+8]=='o' && p[i+9]=='c' && p[i+10]=='_' && p[i+11]=='c' &&
                 p[i+12]=='o' && p[i+13]=='n' && p[i+14]=='t' && p[i+15]=='i' &&
                 p[i+16]=='g' && p[i+17]==' ' && p[i+18]=='e' && p[i+19]=='r') {
-                s_kaf = ro_lo + i;
+                s_kaf = kl.ro_lo + i;
                 break;
             }
         }
     }
     if (!s_kaf) { req->rc = -6; return 0; }
 
-    uint64_t t_end = rx_lo + 0x760000ULL;
-    if (t_end > rx_hi) t_end = rx_hi;
-    uint64_t kernel_map_ptr = 0;
-    for (uint64_t a = rx_lo; a + 7 <= t_end; ++a) {
+    uint64_t kaf_ref = 0;
+    for (uint64_t a = kl.rx_lo; a + 7ULL <= kl.rx_hi; ++a) {
         const volatile uint8_t *p = (const volatile uint8_t *)a;
         if ((p[0] == 0x48 || p[0] == 0x4C) && p[1] == 0x8D && (p[2] & 0xC7) == 0x05) {
             int32_t disp = *(const volatile int32_t *)(a + 3);
-            uint64_t tgt = (a + 7) + (int64_t)disp;
-            if (tgt >= s_kaf - 64 && tgt <= s_kaf) {
-                for (uint64_t c = a - 280; c + 7 <= a - 96; ++c) {
-                    const volatile uint8_t *q = (const volatile uint8_t *)c;
-                    if (q[0] == 0x4C && q[1] == 0x8D && q[2] == 0x35) {
-                        int32_t kdisp = *(const volatile int32_t *)(c + 3);
-                        uint64_t ktgt = (c + 7) + (int64_t)kdisp;
-                        if (ktgt >= rw_lo && ktgt < base + 0x3000000ULL) kernel_map_ptr = ktgt;
-                    }
-                }
+            uint64_t tgt = (a + 7ULL) + (uint64_t)(int64_t)disp;
+            if (tgt >= s_kaf - 64ULL && tgt <= s_kaf) {
+                kaf_ref = a;
                 break;
             }
         }
     }
-    if (!kernel_map_ptr) { req->rc = -7; return 0; }
+    if (!kaf_ref || kaf_ref < kl.rx_lo + 280ULL) { req->rc = -7; return 0; }
 
-    uint64_t kmem_alloc_fn = 0, kmem_free_fn = 0;
-    for (uint64_t c = rx_lo; c + 24 <= t_end; ++c) {
-        const volatile uint8_t *q = (const volatile uint8_t *)c;
-        if ((q[0] != 0x48 && q[0] != 0x4C) || (q[1] != 0x8D && q[1] != 0x8B) || (q[2] & 0xC7) != 0x05) continue;
-        int32_t disp = *(const volatile int32_t *)(c + 3);
-        if ((c + 7) + (int64_t)disp != kernel_map_ptr) continue;
-        for (int k = 7; k <= 24; ++k) {
-            if (q[k] != 0xE8) continue;
-            int32_t rel = *(const volatile int32_t *)(c + k + 1);
-            uint64_t ct = (c + k + 5) + (int64_t)rel;
-            if (!in_range(ct, rx_lo, t_end - 48) || *(const volatile uint8_t *)ct != 0x55) break;
-            const volatile uint8_t *f = (const volatile uint8_t *)ct;
-            if (!kmem_alloc_fn) {
-                for (int b = 12; b <= 32; ++b) {
-                    if (f[b]==0x48 && f[b+1]==0x81 && f[b+2]==0xFE &&
-                        f[b+3]==0xFF && f[b+4]==0x7F && f[b+5]==0xFF && f[b+6]==0xFF) {
-                        if (f[4] == 0x41 && f[5] == 0x57 && f[6] == 0x41 && f[7] == 0x56) {
-                            kmem_alloc_fn = ct;
-                        }
-                        break;
-                    }
-                }
+    // Pass A: exact %r14 load (`lea kernel_map(%rip), %r14`), Pass B: any RIP-relative rw global
+    uint64_t kernel_map_ptr = 0, kmem_alloc_fn = 0, kmem_free_fn = 0;
+    for (int pass = 0; pass < 2 && !kmem_alloc_fn; ++pass) {
+        for (uint64_t c = kaf_ref - 280ULL; c + 7ULL <= kaf_ref - 64ULL; ++c) {
+            const volatile uint8_t *q = (const volatile uint8_t *)c;
+            if (pass == 0) {
+                if (q[0] != 0x4C || q[1] != 0x8D || q[2] != 0x35) continue;
+            } else {
+                if ((q[0] != 0x48 && q[0] != 0x4C) || (q[1] != 0x8D && q[1] != 0x8B) || (q[2] & 0xC7) != 0x05) continue;
             }
-            if (!kmem_free_fn &&
-                f[0]==0x55 && f[1]==0x48 && f[2]==0x89 && f[3]==0xE5 &&
-                f[4]==0x48 && f[5]==0x8D && f[6]==0x94 && f[7]==0x16 &&
-                f[8]==0xFF && f[9]==0x3F && f[10]==0x00 && f[11]==0x00) {
-                kmem_free_fn = ct;
+            int32_t kdisp = *(const volatile int32_t *)(c + 3);
+            uint64_t ktgt = (c + 7ULL) + (uint64_t)(int64_t)kdisp;
+            if (!kernel_in_range(ktgt, kl.rw_lo, kl.rw_hi - 8ULL) || (ktgt & 7ULL) != 0) continue;
+            uint64_t kval = *(const volatile uint64_t *)ktgt;
+            if (!kernel_is_ptr(kval)) continue;
+            if (find_kmem_funcs(&kl, ktgt, &kmem_alloc_fn, &kmem_free_fn)) {
+                kernel_map_ptr = ktgt;
+                break;
             }
-            break;
         }
-        if (kmem_alloc_fn && kmem_free_fn) break;
     }
-    if (!kmem_alloc_fn || !kmem_free_fn) { req->rc = -8; return 0; }
+    if (!kernel_map_ptr || !kmem_alloc_fn || !kmem_free_fn) { req->rc = -8; return 0; }
 
     void *kmap = *(void *const volatile *)kernel_map_ptr;
-    if (!kmap || ((uint64_t)kmap >> 48) != 0xFFFF) { req->rc = -9; return 0; }
+    if (!kmap || !kernel_is_ptr((uint64_t)kmap)) { req->rc = -9; return 0; }
     if (req->wrapper_len == 0 || req->wrapper_len > sizeof(((BtAudioShared *)0)->code)) { req->rc = -10; return 0; }
 
     // 4. Allocate 32 KB RWX kernel page via FreeBSD kmem_alloc(kernel_map, 0x8000)
     kmem_alloc_fn_t kalloc = (kmem_alloc_fn_t)kmem_alloc_fn;
     uint64_t kaddr = kalloc(kmap, BT_AUDIO_ALLOC_SIZE);
-    if (!kaddr || (kaddr >> 48) != 0xFFFF) { req->rc = -11; return 0; }
+    if (!kaddr || !kernel_is_ptr(kaddr)) { req->rc = -11; return 0; }
 
     volatile uint8_t *kp = (volatile uint8_t *)kaddr;
     for (uint64_t i = 0; i < BT_AUDIO_ALLOC_SIZE; ++i) kp[i] = 0;
@@ -332,7 +309,7 @@ RING0_FN static int kernel_audio_install(void *thread, struct AudioInstallArgs *
     __asm__ volatile("mfence" ::: "memory");
 
     req->st.installed      = true;
-    req->st.kbase          = base;
+    req->st.kbase          = kl.kbase;
     req->st.bt_cdevsw      = bt_cdevsw;
     req->st.orig_d_ioctl   = orig_d_ioctl;
     req->st.copyin_fn      = copyin_fn;
