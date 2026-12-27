@@ -18,6 +18,8 @@ typedef struct {
                       const uint8_t color[3], uint8_t brightness,
                       uint8_t player_slot, bool is_keepalive);
     void (*on_hp_volume)(int vpad_slot, uint8_t raw_ps4_vol);
+    void (*on_motion_config)(int vpad_slot, bool reset_orient,
+                             bool tilt_corr, bool gyro_deadband);
     void (*on_disconnect)(int vpad_slot, const char *reason);
     void (*on_auto_power_off)(uint32_t seconds);
 } VPadCallbacks;

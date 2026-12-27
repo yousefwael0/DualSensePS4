@@ -68,6 +68,16 @@ void daemon_sys_ensure_data_dirs(void) {
     daemon_sys_mkdir("/user/data/dualsenseps4", 0777);
 }
 
+int daemon_sys_kqueue(void) {
+    return (int)daemon_syscall(362L);
+}
+
+long daemon_sys_kevent(int kq, const void *changelist, int nchanges,
+                       void *eventlist, int nevents, const void *timeout) {
+    return daemon_syscall(363L, (long)kq, (long)changelist, (long)nchanges,
+                          (long)eventlist, (long)nevents, (long)timeout);
+}
+
 int daemon_sys_nanosleep(uint64_t ns) {
     struct {
         int64_t tv_sec;

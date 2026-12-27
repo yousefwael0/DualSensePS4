@@ -65,6 +65,8 @@ void     ds_motion_reset(DualSenseMotionState *motion);
 int      ds_decode_bt_report(const uint8_t *report, size_t length,
                              const DualSenseCalibration *cal,
                              DualSenseMotionState *motion,
+                             bool tilt_correction,
+                             bool gyro_deadband,
                              uint64_t host_time_us,
                              DualSenseDecodedReport *out);
 

@@ -150,6 +150,9 @@ typedef struct {
     bool       has_set_battery;
     uint8_t    last_jack_type;
     uint32_t   seen_hp_vol_seq;
+    bool       has_motion_cfg;
+    bool       last_tilt_corr;
+    bool       last_gyro_deadband;
 } VPadSlotState;
 
 static VPadSlotState g_slots[VPAD_MAX_SLOTS];
@@ -1092,6 +1095,7 @@ void vpad_poll_remote_settings(void) {
 
     uint64_t now = daemon_sys_time_us();
     bool polled_any = false;
+    bool pending_unbind[VPAD_MAX_SLOTS] = { false, false, false, false };
 
     for (int i = 0; i < VPAD_MAX_SLOTS; ++i) {
         VPadSlotState *s = &g_slots[i];
@@ -1104,6 +1108,7 @@ void vpad_poll_remote_settings(void) {
         polled_any = true;
 
         // 1. Real PS4 user binding & player slot from SceSysCore SetUserColor (0x80084824)
+        //    Defer clearing user_bound on obs_col==0 until after logout check to avoid losing the logout race.
         bool slot_changed = false;
         if (s_vkern.obs_installed) {
             uint8_t obs_col = s_hid_obs.user_color[i];
@@ -1116,7 +1121,7 @@ void vpad_poll_remote_settings(void) {
                     slot_changed     = true;
                 }
             } else if (s->user_bound && obs_col == 0) {
-                s->user_bound = false;
+                pending_unbind[i] = true;
             }
         }
 
@@ -1128,9 +1133,23 @@ void vpad_poll_remote_settings(void) {
             }
         }
 
-        // 3. Rumble, lightbar RGB, and per-controller brightness (1:1 passthrough)
-        uint8_t lg = setting[3];
-        uint8_t sm = setting[4];
+        // 3. Native PS4 motion sensor flags (libScePad.sprx @ 0x615c..0x616f)
+        bool reset_orient  = (setting[0] != 0);
+        bool tilt_corr     = (setting[1] != 0);
+        bool gyro_deadband = (setting[2] != 0);
+        if (reset_orient || !s->has_motion_cfg ||
+            tilt_corr != s->last_tilt_corr || gyro_deadband != s->last_gyro_deadband) {
+            s->has_motion_cfg     = true;
+            s->last_tilt_corr     = tilt_corr;
+            s->last_gyro_deadband = gyro_deadband;
+            if (s_cbs.on_motion_config) {
+                s_cbs.on_motion_config(i, reset_orient, tilt_corr, gyro_deadband);
+            }
+        }
+
+        // 4. Rumble (respecting PS4 Enable Vibration setting[16]), lightbar RGB & brightness (1:1)
+        uint8_t lg = setting[16] ? setting[3] : 0;
+        uint8_t sm = setting[16] ? setting[4] : 0;
         uint8_t cr = setting[5];
         uint8_t cg = setting[6];
         uint8_t cb = setting[7];
@@ -1173,7 +1192,7 @@ void vpad_poll_remote_settings(void) {
         }
     }
 
-    // 4. Native PS4 Auto Power-Off timer update (0x80044828, observed on /dev/hid)
+    // 5. Native PS4 Auto Power-Off timer update (0x80044828, observed on /dev/hid)
     if (polled_any && s_vkern.obs_installed && s_hid_obs.auto_off_seq != s_seen_auto_off_seq) {
         s_seen_auto_off_seq = s_hid_obs.auto_off_seq;
         if (s_cbs.on_auto_power_off) {
@@ -1181,7 +1200,7 @@ void vpad_poll_remote_settings(void) {
         }
     }
 
-    // 5. Push-driven per-user logout disconnect (only disconnects the logged-out user's DualSense)
+    // 6. Push-driven per-user logout disconnect (evaluated BEFORE clearing pending_unbind)
     uint32_t logout_mask = __sync_fetch_and_and(&s_pending_logout_colors, 0);
     if (logout_mask != 0 && s_cbs.on_disconnect) {
         for (int i = 0; i < VPAD_MAX_SLOTS; ++i) {
@@ -1191,8 +1210,16 @@ void vpad_poll_remote_settings(void) {
                 daemon_log(LOG_LEVEL_INFO,
                            "vpad: Player %d logged out -> disconnecting DualSense on Slot %d",
                            col, i);
+                pending_unbind[i] = false;
                 s_cbs.on_disconnect(i, "PS4 user logout");
             }
+        }
+    }
+
+    // Apply deferred user_bound=false transitions for slots that weren't just disconnected by logout
+    for (int i = 0; i < VPAD_MAX_SLOTS; ++i) {
+        if (pending_unbind[i] && g_slots[i].active) {
+            g_slots[i].user_bound = false;
         }
     }
 }

@@ -261,31 +261,28 @@ RING0_FN bool kernel_find_mem_helpers(const KernelLayout *kl, KernelMemHelpers *
         }
     }
 
-    // 2. Resolve raw FreeBSD copyout via /dev/hid's copyout wrapper (call copyout; test eax,eax; mov $0x803B0006, reg)
+    // 2. Resolve raw FreeBSD copyout via /dev/hid's copyout wrapper (call copyout; test eax,eax; ... 0x803B0006)
     uint64_t hid_anchor = 0;
     if (kernel_find_cdevsw(kl, "hid", NULL, &hid_anchor)) {
         uint64_t hlo = 0, hhi = 0;
         kernel_make_rx_window(kl, hid_anchor, 0x20000ULL, 0x20000ULL, &hlo, &hhi);
-        for (uint64_t a = hlo + 16ULL; a + 16ULL <= hhi; ++a) {
-            const volatile uint8_t *q = (const volatile uint8_t *)a;
-            // mov r?, rdi; mov r?, rsi; mov r?, rdx; call copyout; test eax, eax; mov $0x803B0006, ecx
-            if ((q[0] == 0x48 || q[0] == 0x4C) && q[1] == 0x89 && (q[2] & 0xC7) == 0xC7 &&
-                (q[3] == 0x48 || q[3] == 0x4C) && q[4] == 0x89 && (q[5] & 0xC7) == 0xC6 &&
-                (q[6] == 0x48 || q[6] == 0x4C) && q[7] == 0x89 && (q[8] & 0xC7) == 0xC2 &&
-                q[9] == 0xE8 && q[14] == 0x85 && q[15] == 0xC0) {
-                for (int k = 16; k <= 24 && a + (uint64_t)k + 4ULL <= hhi; ++k) {
-                    if (q[k] == 0x06 && q[k + 1] == 0x00 && q[k + 2] == 0x3B && q[k + 3] == 0x80) {
-                        int32_t crel = *(const volatile int32_t *)(a + 10);
-                        uint64_t cand = (a + 14ULL) + (uint64_t)(int64_t)crel;
-                        if (kernel_in_range(cand, kl->rx_lo, kl->rx_hi - 16ULL) &&
-                            cand != out->copyin_fn) {
-                            out->copyout_fn = cand;
-                            break;
-                        }
+        for (uint64_t a = hlo + 28ULL; a + 4ULL <= hhi; ++a) {
+            const volatile uint8_t *p = (const volatile uint8_t *)a;
+            if (p[0] != 0x06 || p[1] != 0x00 || p[2] != 0x3B || p[3] != 0x80) continue;
+            for (uint64_t back = 6ULL; back <= 24ULL; ++back) {
+                uint64_t ca = a - back;
+                const volatile uint8_t *q = (const volatile uint8_t *)ca;
+                if (q[0] == 0xE8 && q[5] == 0x85 && q[6] == 0xC0) {
+                    int32_t crel = *(const volatile int32_t *)(ca + 1);
+                    uint64_t cand = (ca + 5ULL) + (uint64_t)(int64_t)crel;
+                    if (kernel_in_range(cand, kl->rx_lo, kl->rx_hi - 16ULL) &&
+                        cand != out->copyin_fn) {
+                        out->copyout_fn = cand;
+                        break;
                     }
                 }
-                if (out->copyout_fn) break;
             }
+            if (out->copyout_fn) break;
         }
     }
 

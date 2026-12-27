@@ -17,6 +17,9 @@ int      daemon_sys_close(int fd);
 int      daemon_sys_unlink(const char *path);
 int      daemon_sys_mkdir(const char *path, int mode);
 void     daemon_sys_ensure_data_dirs(void);
+int      daemon_sys_kqueue(void);
+long     daemon_sys_kevent(int kq, const void *changelist, int nchanges,
+                           void *eventlist, int nevents, const void *timeout);
 int      daemon_sys_nanosleep(uint64_t ns);
 int      daemon_sys_usleep(uint32_t us);
 uint64_t daemon_sys_time_us(void);

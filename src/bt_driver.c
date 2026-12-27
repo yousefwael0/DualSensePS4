@@ -18,10 +18,8 @@
 #include "vpad.h"
 #include <string.h>
 
-// FreeBSD / Orbis syscalls & kqueue constants
+// FreeBSD / Orbis syscall & kqueue constants
 #define SYS_IOCTL        54
-#define SYS_KQUEUE       362
-#define SYS_KEVENT       363
 
 #define KQ_EVFILT_READ   (-1)
 #define KQ_EVFILT_VNODE  (-4)
@@ -78,6 +76,8 @@ typedef struct {
 
     DualSenseCalibration calibration;
     DualSenseMotionState motion;
+    bool                 motion_tilt_corr;
+    bool                 motion_gyro_deadband;
 
     // Output state (protected by s_dev_mtx)
     DualSenseOutState    out;
@@ -92,7 +92,7 @@ typedef struct {
     volatile bool        audio_armed;
     volatile bool        audio_start_failed;
     volatile uint32_t    audio_gen;
-    volatile bool        tx_flush_off;
+    volatile uint8_t     tx_flush_mode;   // 0=none, 1=disconnect (skip Sniff), 2=shutdown (restore Sniff)
 
     // DualSense-side RX telemetry (updated on RX thread, read & reset on main thread)
     uint32_t             rx_pkts;
@@ -142,8 +142,9 @@ static int      s_bt_reg_count      = 0;
 static int      s_bt_edge_reg_count = 0;
 
 static BtDevice s_devices[BT_MAX_DEVICES];
-static void    *s_dev_mtx     = NULL;
-static bool     s_dev_mtx_ok  = false;
+static void    *s_dev_mtx       = NULL;
+static bool     s_dev_mtx_ok    = false;
+static int      s_tx_stream_idx = -1; // protected by s_dev_mtx (checked by bt_wait_tx_idle)
 
 static void            *s_tx_thread   = NULL;
 static volatile bool    s_tx_running  = false;
@@ -197,8 +198,10 @@ static void bt_device_reset_rx_stats(BtDevice *dev) {
 
 static void bt_device_init_entry(BtDevice *dev) {
     memset(dev, 0, sizeof(*dev));
-    dev->vpad_slot       = -1;
-    dev->out.player_slot = 1;
+    dev->vpad_slot            = -1;
+    dev->out.player_slot      = 1;
+    dev->motion_tilt_corr     = true;
+    dev->motion_gyro_deadband = true;
     ds_calibration_set_defaults(&dev->calibration);
     ds_motion_reset(&dev->motion);
 }
@@ -218,6 +221,7 @@ static void bt_device_reset_session(BtDevice *dev) {
     dev->audio_start_failed   = false;
     dev->jack_reported        = false;
     dev->jack_seen_init       = false;
+    dev->out.hp_audio_en      = false;
     dev->out_has_base         = false;
     __sync_fetch_and_and(&dev->pending_dirty, 0);
     ds_calibration_set_defaults(&dev->calibration);
@@ -265,9 +269,10 @@ static BtDevice *bt_dev_acquire(uint64_t address) {
 }
 
 static void bt_wait_tx_idle(BtDevice *dev) {
+    int dev_idx = (int)(dev - s_devices);
     for (int w = 0; w < 200; ++w) {
         dev_lock();
-        bool busy = dev->tx_busy;
+        bool busy = dev->tx_busy || (s_tx_stream_idx == dev_idx);
         dev_unlock();
         if (!busy) return;
         daemon_sys_usleep(2000);
@@ -317,9 +322,10 @@ static void bt_disconnect_device(BtDevice *dev, const char *reason) {
     }
     uint64_t mac   = dev->address;
     int      vslot = dev->vpad_slot;
+    bool     bound  = (vslot >= 0) && vpad_is_user_bound_slot(vslot);
     int      player = (vslot >= 0) ? vpad_get_assigned_slot_num(vslot) : 1;
-    dev->want_audio   = false;
-    dev->tx_flush_off = true;
+    dev->want_audio    = false;
+    dev->tx_flush_mode = 1; // disconnect: skip BT Sniff restore since radio is powering off
     dev_unlock();
 
     daemon_log(LOG_LEVEL_INFO, "DualSense BT (0x%llX): disconnecting (%s), closing Slot %d",
@@ -327,7 +333,7 @@ static void bt_disconnect_device(BtDevice *dev, const char *reason) {
 
     bt_tx_wake();
     for (int w = 0; w < 40; ++w) {
-        if (!dev->tx_flush_off) break;
+        if (dev->tx_flush_mode == 0) break;
         daemon_sys_usleep(5000);
     }
 
@@ -348,7 +354,11 @@ static void bt_disconnect_device(BtDevice *dev, const char *reason) {
                    (unsigned long long)mac, rc);
     }
 
-    daemon_notify("DualSense (Player %d) Turned Off", player);
+    if (bound) {
+        daemon_notify("DualSense (Player %d) Turned Off", player);
+    } else {
+        daemon_notify("DualSense Turned Off");
+    }
 }
 
 // -------------------------------------------------------------
@@ -447,6 +457,21 @@ void bt_driver_set_hp_volume_slot(int vpad_slot, uint8_t raw_ps4_vol) {
     }
 }
 
+void bt_driver_set_motion_config_slot(int vpad_slot, bool reset_orient,
+                                      bool tilt_corr, bool gyro_deadband) {
+    if (vpad_slot < 0) return;
+    // Called on the same main thread that runs bt_process_decoded_report
+    for (int i = 0; i < BT_MAX_DEVICES; ++i) {
+        BtDevice *dev = &s_devices[i];
+        if (dev->connected && !dev->releasing && dev->vpad_slot == vpad_slot) {
+            if (reset_orient) ds_motion_reset(&dev->motion);
+            dev->motion_tilt_corr     = tilt_corr;
+            dev->motion_gyro_deadband = gyro_deadband;
+            break;
+        }
+    }
+}
+
 void bt_driver_disconnect_slot(int vpad_slot, const char *reason) {
     if (vpad_slot < 0) return;
     BtDevice *target = NULL;
@@ -477,7 +502,9 @@ static int bt_ioctl_pair(unsigned long ioctl_cmd, uint16_t vid, uint16_t pid, co
 static void bt_process_decoded_report(BtDevice *dev, const uint8_t *raw_report, size_t raw_len) {
     uint64_t now_us = daemon_sys_time_us();
     DualSenseDecodedReport dec;
-    int rc = ds_decode_bt_report(raw_report, raw_len, &dev->calibration, &dev->motion, now_us, &dec);
+    int rc = ds_decode_bt_report(raw_report, raw_len, &dev->calibration, &dev->motion,
+                                 dev->motion_tilt_corr, dev->motion_gyro_deadband,
+                                 now_us, &dec);
     if (rc != 0) {
         if (rc == -1) dev->rx_crc++;
         if (dev->decode_drops < 5 || (dev->decode_drops % 250 == 0)) {
@@ -495,6 +522,7 @@ static void bt_process_decoded_report(BtDevice *dev, const uint8_t *raw_report, 
                        (unsigned long long)dev->address);
             return;
         }
+
         dev_lock();
         dev->vpad_slot                = slot;
         dev->connected                = true;
@@ -503,10 +531,9 @@ static void bt_process_decoded_report(BtDevice *dev, const uint8_t *raw_report, 
         dev->out.player_slot          = (uint8_t)vpad_get_assigned_slot_num(slot);
         dev_unlock();
 
-        int slot_num = vpad_get_assigned_slot_num(slot);
-        daemon_notify("DualSense Connected (Player %d)", slot_num);
-        daemon_log(LOG_LEVEL_INFO, "controller_connected: DualSense BT 0x%llX (Slot %d, Player %d)",
-                   (unsigned long long)dev->address, slot, slot_num);
+        daemon_notify("DualSense Connected");
+        daemon_log(LOG_LEVEL_INFO, "controller_connected: DualSense BT 0x%llX (Slot %d)",
+                   (unsigned long long)dev->address, slot);
 
         uint32_t orig_cap = dev->original_capacity;
         int cap_rc = bt_kernel_set_capacity(dev->address, false, &orig_cap);
@@ -703,14 +730,25 @@ bool bt_driver_stop_watch_active(void) {
     return s_stop_watch_ok;
 }
 
+bool bt_driver_has_pending_idle_work(void) {
+    if (s_pending_log.ready) return true;
+    for (int i = 0; i < BT_MAX_DEVICES; ++i) {
+        if (s_devices[i].disconnect_until != 0) return true;
+    }
+    return false;
+}
+
 void bt_driver_wait_and_poll(int timeout_ms, bool *out_stop_changed) {
     if (out_stop_changed) *out_stop_changed = false;
     if (!s_bt_running || s_bt_fd < 0 || s_bt_queue < 0) return;
 
     struct { long seconds; long nanoseconds; } timeout;
-    if (timeout_ms < 0) timeout_ms = 0;
-    timeout.seconds     = timeout_ms / 1000;
-    timeout.nanoseconds = (long)(timeout_ms % 1000) * 1000000L;
+    const void *timeout_ptr = NULL; // NULL timespec = infinite wait (true 0 wakeups/sec idle)
+    if (timeout_ms >= 0) {
+        timeout.seconds     = timeout_ms / 1000;
+        timeout.nanoseconds = (long)(timeout_ms % 1000) * 1000000L;
+        timeout_ptr         = &timeout;
+    }
 
     struct {
         uint64_t ident;
@@ -722,7 +760,7 @@ void bt_driver_wait_and_poll(int timeout_ms, bool *out_stop_changed) {
     } events[4];
 
     static uint32_t s_kevent_drop_cnt = 0;
-    long ready = daemon_syscall(SYS_KEVENT, s_bt_queue, 0, 0, (long)events, 4, (long)&timeout);
+    long ready = daemon_sys_kevent(s_bt_queue, NULL, 0, events, 4, timeout_ptr);
 
     bool bt_readable = false;
     for (long e = 0; e < ready; ++e) {
@@ -752,15 +790,17 @@ void bt_driver_wait_and_poll(int timeout_ms, bool *out_stop_changed) {
             dev_lock();
             BtDevice *existing = bt_dev_find_locked(address);
             bool active = (existing && existing->disconnect_until == 0 && !existing->releasing);
-            int player = (active && existing->vpad_slot >= 0) ? vpad_get_assigned_slot_num(existing->vpad_slot) : 1;
-            int vslot  = active ? existing->vpad_slot : -1;
+            int  vslot  = active ? existing->vpad_slot : -1;
+            bool bound  = (vslot >= 0) && vpad_is_user_bound_slot(vslot);
+            int  player = (vslot >= 0) ? vpad_get_assigned_slot_num(vslot) : 1;
             dev_unlock();
 
             if (active) {
                 daemon_log(LOG_LEVEL_INFO, "DualSense BT (0x%llX): instant disconnect event (0x19), closing Slot %d",
                            (unsigned long long)address, vslot);
                 bt_dev_release(existing, false);
-                daemon_notify("DualSense (Player %d) Disconnected", player);
+                if (bound) daemon_notify("DualSense (Player %d) Disconnected", player);
+                else       daemon_notify("DualSense Disconnected");
             }
             continue;
         }
@@ -829,14 +869,16 @@ void bt_driver_housekeeping(void) {
         // 1. Link-loss silence timeout
         uint64_t silence_limit = dev->extended_mode ? BT_EXTENDED_TIMEOUT_US : BT_BASIC_TIMEOUT_US;
         if (now_us - dev->last_input_time > silence_limit) {
-            int player = (dev->vpad_slot >= 0) ? vpad_get_assigned_slot_num(dev->vpad_slot) : 1;
+            bool bound  = (dev->vpad_slot >= 0) && vpad_is_user_bound_slot(dev->vpad_slot);
+            int  player = (dev->vpad_slot >= 0) ? vpad_get_assigned_slot_num(dev->vpad_slot) : 1;
             daemon_log(LOG_LEVEL_INFO,
                        "controller_disconnected: DualSense BT 0x%llX silent %llu ms, closing Slot %d",
                        (unsigned long long)dev->address,
                        (unsigned long long)((now_us - dev->last_input_time) / 1000ULL),
                        dev->vpad_slot);
             bt_dev_release(dev, false);
-            daemon_notify("DualSense (Player %d) Disconnected", player);
+            if (bound) daemon_notify("DualSense (Player %d) Disconnected", player);
+            else       daemon_notify("DualSense Disconnected");
             continue;
         }
 
@@ -1025,7 +1067,7 @@ static void *bt_tx_thread_main(void *arg) {
             BtDevice *sdev = &s_devices[stream_idx];
             bool still_valid = sdev->connected && !sdev->releasing && sdev->want_audio &&
                                sdev->address == stream_mac && sdev->audio_gen == seen_agen &&
-                               !sdev->tx_flush_off;
+                               sdev->tx_flush_mode == 0;
             if (!still_valid) {
                 bt_tx_publish_audio_stats("final", sdev, &txs, true);
                 bt_audio_stop();
@@ -1033,17 +1075,23 @@ static void *bt_tx_thread_main(void *arg) {
                 if (bt_tx_begin_use(sdev, stream_mac, &snap)) {
                     if (sdev->capacity_patched && !sdev->output_unsupported) {
                         snap.hp_audio_en = false;
-                        bool flush_off = sdev->tx_flush_off;
-                        uint32_t stop_mask = flush_off ? (DS_DIRTY_ALL_BASE | DS_DIRTY_RUMBLE | DS_DIRTY_AUDIO)
+                        uint8_t fmode = sdev->tx_flush_mode;
+                        bool clear_all = (fmode != 0);
+                        uint32_t stop_mask = clear_all ? (DS_DIRTY_ALL_BASE | DS_DIRTY_RUMBLE | DS_DIRTY_AUDIO)
                                                        : (DS_DIRTY_AUDIO | DS_DIRTY_INIT_CFG);
-                        bt_tx_send_state_0x31(sdev, &snap, 0, stop_mask, flush_off, 25);
-                        if (!flush_off) {
+                        bt_tx_send_state_0x31(sdev, &snap, 0, stop_mask, clear_all, 25);
+                        // Restore BT Sniff on normal unplug OR daemon shutdown (fmode==2); skip only on power-off (fmode==1)
+                        if (fmode != 1U) {
                             bt_kernel_set_audio_link_mode(stream_mac, false);
                         }
                         __sync_fetch_and_and(&sdev->pending_dirty, ~stop_mask);
                     }
                     bt_tx_end_use(sdev);
                 }
+                if (sdev->tx_flush_mode != 0) sdev->tx_flush_mode = 0;
+                dev_lock();
+                s_tx_stream_idx = -1;
+                dev_unlock();
                 stream_idx = -1;
                 stream_mac = 0;
             }
@@ -1054,7 +1102,7 @@ static void *bt_tx_thread_main(void *arg) {
         for (int i = 0; i < BT_MAX_DEVICES; ++i) {
             BtDevice *dev = &s_devices[i];
 
-            if (dev->tx_flush_off) {
+            if (dev->tx_flush_mode != 0) {
                 DualSenseOutState snap;
                 if (bt_tx_begin_use(dev, 0, &snap)) {
                     if (dev->capacity_patched && !dev->output_unsupported) {
@@ -1066,7 +1114,7 @@ static void *bt_tx_thread_main(void *arg) {
                     }
                     bt_tx_end_use(dev);
                 }
-                dev->tx_flush_off = false;
+                dev->tx_flush_mode = 0;
                 continue;
             }
 
@@ -1093,6 +1141,9 @@ static void *bt_tx_thread_main(void *arg) {
                     }
                     bt_audio_flush();
                     dev->tx_last_rmb_in = dev->rmb_in;
+                    dev_lock();
+                    s_tx_stream_idx = i;
+                    dev_unlock();
                     stream_idx          = i;
                     stream_mac          = dev->address;
                     seen_agen           = dev->audio_gen;
@@ -1165,7 +1216,7 @@ static void *bt_tx_thread_main(void *arg) {
         // 4. Driven directly by orbis_audiod's hardware 48 kHz clock (Sony PS5 0x6CE7E0 -> 0x6CE4A0)
         BtDevice *sdev = &s_devices[stream_idx];
         if (!sdev->connected || sdev->releasing || !sdev->want_audio ||
-            sdev->address != stream_mac || sdev->audio_gen != seen_agen || sdev->tx_flush_off) {
+            sdev->address != stream_mac || sdev->audio_gen != seen_agen || sdev->tx_flush_mode != 0) {
             continue;
         }
 
@@ -1269,6 +1320,9 @@ static void *bt_tx_thread_main(void *arg) {
             }
             bt_tx_end_use(sdev);
         }
+        dev_lock();
+        s_tx_stream_idx = -1;
+        dev_unlock();
     }
 
     daemon_log(LOG_LEVEL_INFO, "bt_driver: unified TX thread stopped");
@@ -1291,8 +1345,9 @@ int bt_driver_init(int stop_dir_fd) {
     daemon_log(LOG_LEVEL_INFO, "bt_driver: open(/dev/bt) = %d", s_bt_fd);
     if (s_bt_fd < 0) return -2;
 
-    s_bt_queue = (int)daemon_syscall(SYS_KQUEUE, 0, 0, 0);
+    s_bt_queue = daemon_sys_kqueue();
     if (s_bt_queue < 0) {
+        daemon_log(LOG_LEVEL_ERROR, "bt_driver: kqueue() failed (%d)", s_bt_queue);
         daemon_sys_close(s_bt_fd);
         s_bt_fd = -1;
         return -3;
@@ -1306,7 +1361,9 @@ int bt_driver_init(int stop_dir_fd) {
         long     data;
         void    *udata;
     } change = { (uint64_t)s_bt_fd, KQ_EVFILT_READ, KQ_EV_ADD, 0, 0, NULL };
-    if (daemon_syscall(SYS_KEVENT, s_bt_queue, (long)&change, 1, 0, 0, 0) != 0) {
+    long krc = daemon_sys_kevent(s_bt_queue, &change, 1, NULL, 0, NULL);
+    if (krc != 0) {
+        daemon_log(LOG_LEVEL_ERROR, "bt_driver: kevent(bt_fd=%d) failed (%ld)", s_bt_fd, krc);
         daemon_sys_close(s_bt_queue); s_bt_queue = -1;
         daemon_sys_close(s_bt_fd);    s_bt_fd = -1;
         return -4;
@@ -1327,14 +1384,16 @@ int bt_driver_init(int stop_dir_fd) {
             KQ_NOTE_WRITE | KQ_NOTE_EXTEND | KQ_NOTE_RENAME,
             0, NULL
         };
-        long vrc = daemon_syscall(SYS_KEVENT, s_bt_queue, (long)&vchange, 1, 0, 0, 0);
+        long vrc = daemon_sys_kevent(s_bt_queue, &vchange, 1, NULL, 0, NULL);
         s_stop_watch_ok = (vrc == 0);
         daemon_log(LOG_LEVEL_INFO, "bt_driver: stop-dir EVFILT_VNODE = %ld (fd=%d)", vrc, stop_dir_fd);
     }
 
     // Subscribe ONLY to events we consume (excludes 0x20 TX-complete)
     uint64_t mask = (1ULL << 0x18) | (1ULL << 0x19) | (1ULL << 0x1B) | (1ULL << 0x1C) | (1ULL << 0x1F);
-    if (daemon_sys_write(s_bt_fd, &mask, sizeof(mask)) != (long)sizeof(mask)) {
+    long wrc = daemon_sys_write(s_bt_fd, &mask, sizeof(mask));
+    if (wrc != (long)sizeof(mask)) {
+        daemon_log(LOG_LEVEL_ERROR, "bt_driver: write(bt_fd mask) failed (%ld)", wrc);
         daemon_sys_close(s_bt_queue); s_bt_queue = -1;
         daemon_sys_close(s_bt_fd);    s_bt_fd = -1;
         return -5;
@@ -1396,8 +1455,8 @@ void bt_driver_shutdown(void) {
         dev_lock();
         for (int i = 0; i < BT_MAX_DEVICES; ++i) {
             if (s_devices[i].connected && !s_devices[i].releasing) {
-                s_devices[i].want_audio   = false;
-                s_devices[i].tx_flush_off = true;
+                s_devices[i].want_audio    = false;
+                s_devices[i].tx_flush_mode = 2; // shutdown: clear state AND restore BT Sniff
                 any_flush = true;
             }
         }
@@ -1408,7 +1467,7 @@ void bt_driver_shutdown(void) {
             for (int w = 0; w < 50; ++w) {
                 bool still_pending = false;
                 for (int i = 0; i < BT_MAX_DEVICES; ++i) {
-                    if (s_devices[i].tx_flush_off) { still_pending = true; break; }
+                    if (s_devices[i].tx_flush_mode != 0) { still_pending = true; break; }
                 }
                 if (!still_pending) break;
                 daemon_sys_usleep(5000);

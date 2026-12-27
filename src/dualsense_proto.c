@@ -89,7 +89,8 @@ int ds_parse_bt_calibration(const uint8_t *report, size_t length, DualSenseCalib
 static void ds_motion_update_sony(DualSenseMotionState *m,
                                   float gx, float gy, float gz,
                                   float ax, float ay, float az,
-                                  uint32_t sensor_ts) {
+                                  uint32_t sensor_ts,
+                                  bool tilt_correction) {
     float dt = 0.0f;
     if (m->has_sensor_ts) {
         uint32_t d_ticks = sensor_ts - m->last_sensor_ts;
@@ -120,7 +121,7 @@ static void ds_motion_update_sony(DualSenseMotionState *m,
 
     // 2. Accelerometer tilt correction (Sony gate: | |a| - 1.0 | < 0.08 -> 0.92g..1.08g)
     float amag = sqrtf(ax * ax + ay * ay + az * az);
-    if (fabsf(amag - 1.0f) < 0.08f) {
+    if (tilt_correction && fabsf(amag - 1.0f) < 0.08f) {
         // Rotate body-frame accel into world frame: v = q_new * (ax, ay, az, 0) * conj(q_new)
         float tx = 2.0f * (ny * az - nz * ay);
         float ty = 2.0f * (nz * ax - nx * az);
@@ -172,6 +173,8 @@ static void ds_motion_update_sony(DualSenseMotionState *m,
 int ds_decode_bt_report(const uint8_t *report, size_t length,
                         const DualSenseCalibration *cal,
                         DualSenseMotionState *motion,
+                        bool tilt_correction,
+                        bool gyro_deadband,
                         uint64_t host_time_us,
                         DualSenseDecodedReport *out) {
     static const uint32_t dpad_map[9] = {
@@ -295,9 +298,19 @@ int ds_decode_bt_report(const uint8_t *report, size_t length,
             raw_accel[i] = read_le16s(data + 21 + i * 2);
         }
         if (cal) {
-            ds4->acell.x = ((float)raw_gyro[0]  - cal->gyro_bias[0])  * cal->gyro_scale[0];
-            ds4->acell.y = ((float)raw_gyro[1]  - cal->gyro_bias[1])  * cal->gyro_scale[1];
-            ds4->acell.z = ((float)raw_gyro[2]  - cal->gyro_bias[2])  * cal->gyro_scale[2];
+            float gx = ((float)raw_gyro[0] - cal->gyro_bias[0]) * cal->gyro_scale[0];
+            float gy = ((float)raw_gyro[1] - cal->gyro_bias[1]) * cal->gyro_scale[1];
+            float gz = ((float)raw_gyro[2] - cal->gyro_bias[2]) * cal->gyro_scale[2];
+            // Sony PS4 libScePad.sprx @ 0x865b..0x86c3: 1.0 deg/s per-axis angular velocity deadband
+            if (gyro_deadband) {
+                const float db = 0.017453292519943295f;
+                if (fabsf(gx) < db) gx = 0.0f;
+                if (fabsf(gy) < db) gy = 0.0f;
+                if (fabsf(gz) < db) gz = 0.0f;
+            }
+            ds4->acell.x = gx;
+            ds4->acell.y = gy;
+            ds4->acell.z = gz;
             ds4->vel.x   = ((float)raw_accel[0] - cal->accel_bias[0]) * cal->accel_scale[0];
             ds4->vel.y   = ((float)raw_accel[1] - cal->accel_bias[1]) * cal->accel_scale[1];
             ds4->vel.z   = ((float)raw_accel[2] - cal->accel_bias[2]) * cal->accel_scale[2];
@@ -306,7 +319,7 @@ int ds_decode_bt_report(const uint8_t *report, size_t length,
             ds_motion_update_sony(motion,
                                   ds4->acell.x, ds4->acell.y, ds4->acell.z,
                                   ds4->vel.x,   ds4->vel.y,   ds4->vel.z,
-                                  out->sensor_ts);
+                                  out->sensor_ts, tilt_correction);
             ds4->quat.x = motion->quat[0];
             ds4->quat.y = motion->quat[1];
             ds4->quat.z = motion->quat[2];

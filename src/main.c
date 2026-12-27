@@ -91,6 +91,7 @@ int main(int argc, char *argv[]) {
     VPadCallbacks cbs = {
         .on_output         = bt_driver_send_output_slot,
         .on_hp_volume      = bt_driver_set_hp_volume_slot,
+        .on_motion_config  = bt_driver_set_motion_config_slot,
         .on_disconnect     = bt_driver_disconnect_slot,
         .on_auto_power_off = bt_driver_set_idle_timeout_sec,
     };
@@ -122,8 +123,16 @@ int main(int argc, char *argv[]) {
 
     while (g_running) {
         int  connected = bt_driver_connected_count();
-        // Match Sony PS4 Remote Play (NPXS21006 @ 0x3032D8): 10 ms cadence when active, 1 s idle
-        int  wait_ms   = (connected > 0) ? 10 : 1000;
+        // Match Sony PS4 Remote Play (NPXS21006 @ 0x3032D8): 10 ms cadence when active,
+        // infinite block (-1 -> NULL timespec = 0 wakeups/sec) when completely idle.
+        int  wait_ms;
+        if (connected > 0) {
+            wait_ms = 10;
+        } else if (bt_driver_stop_watch_active() && !bt_driver_has_pending_idle_work()) {
+            wait_ms = -1;
+        } else {
+            wait_ms = 250;
+        }
         bool stop_hint = false;
 
         bt_driver_wait_and_poll(wait_ms, &stop_hint);
