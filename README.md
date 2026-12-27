@@ -1,6 +1,6 @@
 # DualSensePS4
 
-A lightweight (~264 KB) GoldHEN background payload forked from [OneFamily](https://github.com/ChiricoG/OneFamily) for jailbroken PS4 consoles (FW 9.00 – 13.52) that makes a PS5 DualSense work wirelessly over Bluetooth as close to a native DualShock 4 as the PS4 allows, including wireless 3.5 mm headphone jack audio.
+A lightweight (~280 KB) GoldHEN background payload forked from [OneFamily](https://github.com/ChiricoG/OneFamily) for jailbroken PS4 consoles (FW 9.00 – 13.52) that makes a PS5 DualSense work wirelessly over Bluetooth as close to a native DualShock 4 as the PS4 allows, including wireless 3.5 mm headphone jack audio.
 
 Removed companion app, INI files and custom button combos.
 
@@ -9,8 +9,8 @@ Removed companion app, INI files and custom button combos.
 - **1:1 input (250 Hz):** Sticks, D-pad, face buttons, L1/R1, analog + digital L2/R2, PS button, Create/Options, and 2-finger touchpad (mapped to match the DualShock 4's touchpad area).
 - **Factory-calibrated motion:** 6-axis gyro and accelerometer using the DualSense's built-in factory calibration.
 - **Natural DS4 rumble:** Full 1:1 vibration using DualSense's DualShock 4-compatible rumble mode. No artificial caps or 4-second cutoffs.
-- **Native lightbar & brightness:** Full 1:1 PS4 lightbar colors in games plus PS4's Quick Menu **Bright / Medium / Dim** setting applied to both the lightbar and DualSense's white player LED. (You'll notice low lightbar brightness on the home screen, that's expected.)
-- **Account switching & Log Out:** PS4 handles user switching across accounts natively, and logging out cleanly powers off the DualSense without unpairing it.
+- **Native lightbar, player LEDs & brightness:** Full 1:1 PS4 lightbar colors in games, white player indicator LEDs matching the PS4's actual player slot (even alongside real DualShock 4 controllers), and PS4's Quick Menu **Bright / Medium / Dim** setting applied to both. (You'll notice low lightbar brightness on the home screen, that's expected.)
+- **Account switching & per-user Log Out:** PS4 handles user switching across accounts natively, and logging out of an account cleanly powers off only that user's DualSense without unpairing it.
 - **Native idle auto-off:** Follows PS4's own **Settings > Power Save > Set Time Until Controllers Turn Off** or the Quick Menu (Hold PS button) settings and powers off the DualSense when idle.
 - **Native battery bars, charging & low-battery alerts:** Feeds the DualSense's real battery level and charging state directly into the PS4, so the Quick Menu battery bars, charging animation, and PS4's native low-battery notification all work without any extra plugins.
 - **Wireless 3.5 mm headphone jack audio:** Plug stereo headphones straight into the DualSense over Bluetooth. The PS4 handles TV mute and unmute, Quick Menu **Volume Control (Headphones)**, and **Output to Headphones** (**All Audio** / **Chat Audio**) natively while audio streams to the DualSense's headphone jack.
@@ -20,9 +20,9 @@ Removed companion app, INI files and custom button combos.
 
 This started as a fork of the great work done at [OneFamily](https://github.com/ChiricoG/OneFamily), which supports dozens of USB controllers and ships a companion `.pkg` app, hundreds of INI profiles, and custom translation layers.
 
-I went for a different approach of perfecting only the DualSense to provide as close to a native DualShock 4 experience as possible on PS4 without fighting extra software, so I stripped the repo down to 6 C files (plus a minimal bundled Opus encoder for wireless headphone audio) and replaced the custom logic with native PS4 behavior:
+I went for a different approach of perfecting only the DualSense to provide as close to a native DualShock 4 experience as possible on PS4 without fighting extra software, so I stripped the repo down to 9 focused C files (plus a minimal bundled Opus encoder for wireless headphone audio) and replaced the custom logic with native PS4 behavior:
 
-1. **Removed the companion app, INI config layer, and all non-DualSense drivers.** Everything you'd want to configure (vibration, lightbar brightness, headphone volume, controller auto-off, button assignments) already exists in PS4 Settings. Standalone ~264 KB payload with no companion `.pkg` app.
+1. **Removed the companion app, INI config layer, and all non-DualSense drivers.** Everything you'd want to configure (vibration, lightbar brightness, headphone volume, controller auto-off, button assignments) already exists in PS4 Settings. Standalone ~280 KB payload with no companion `.pkg` app.
 2. **Made input and output pure 1:1 passthrough.** Removed artificial stick deadzones, trigger swaps, fake button combos, Mute-to-Touchpad remapping, fake touchpad clicks, 4-second rumble cutoffs, clipped lightbar colors, the extra virtual PS press on connect, and constant Bluetooth keepalive spam.
 3. **Switched rumble to DualSense's DS4-compatible mode.** Old haptics mode made light rumbles feel harsh and maxed out; switching to DualSense's DualShock 4-compatible vibration mode matches a real DS4's feel.
 4. **Stopped interfering with PS4 account ownership.** Removed forced account-binding overrides that broke Switch User, and added clean physical Bluetooth power-off on Log Out and idle timeout without unpairing.

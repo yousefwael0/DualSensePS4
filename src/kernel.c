@@ -1,5 +1,5 @@
 /*
- * DualSensePS4 - Shared PS4 Ring-0 Kernel Layout & Symbol Helpers
+ * DualSensePS4 - Shared PS4 Ring-0 Kernel Layout, Symbol & Allocator Helpers
  */
 
 #include "kernel.h"
@@ -100,8 +100,7 @@ RING0_FN bool kernel_find_cdevsw(const KernelLayout *kl, const char *name,
         if (!kernel_in_range(name_ptr, kl->ro_lo, kl->ro_hi - nlen)) continue;
         if (!kernel_is_ptr(ioctl_ptr)) continue;
 
-        // Pick an in-.text driver function as anchor (falls back to d_read/d_write/d_open/d_close
-        // if d_ioctl is already hooked by bt_audio's kernel wrapper).
+        // Fall back to d_read/d_write/d_open/d_close if d_ioctl is already wrapped
         uint64_t anchor = 0;
         if (kernel_in_range(ioctl_ptr, kl->rx_lo, kl->rx_hi - 16ULL)) {
             anchor = ioctl_ptr;
@@ -157,7 +156,6 @@ RING0_FN uint64_t kernel_find_bt_send_anchor(const KernelLayout *kl, uint64_t bt
     kernel_make_rx_window(kl, bt_ioctl, 0x30000ULL, 0x30000ULL, &lo, &hi);
     if (hi <= lo + 32ULL) return 0;
 
-    // Locate `mov $0x802f3709, r32` (B8..BF or 41 B8..BF) next to link+0x1574 capacity read
     for (uint64_t a = lo + 16ULL; a + 20ULL <= hi; ++a) {
         const volatile uint8_t *p = (const volatile uint8_t *)a;
         if (p[0] != 0x09 || p[1] != 0x37 || p[2] != 0x2F || p[3] != 0x80) continue;
@@ -169,7 +167,6 @@ RING0_FN uint64_t kernel_find_bt_send_anchor(const KernelLayout *kl, uint64_t bt
             continue;
         }
 
-        // Confirm link+0x1574 displacement sits right next to the 0x802F3709 check
         bool has_cap_off = false;
         for (int d = -16; d <= 16; ++d) {
             const volatile uint8_t *q = (const volatile uint8_t *)(insn + (int64_t)d);
@@ -181,6 +178,171 @@ RING0_FN uint64_t kernel_find_bt_send_anchor(const KernelLayout *kl, uint64_t bt
         if (has_cap_off) return insn;
     }
     return 0;
+}
+
+RING0_FN static bool find_kmem_funcs(const KernelLayout *kl, uint64_t kmap_ptr,
+                                     uint64_t *out_alloc, uint64_t *out_free) {
+    uint64_t alloc_fn = 0, free_fn = 0;
+    for (uint64_t c = kl->rx_lo; c + 24ULL <= kl->rx_hi; ++c) {
+        const volatile uint8_t *q = (const volatile uint8_t *)c;
+        if ((q[0] != 0x48 && q[0] != 0x4C) || (q[1] != 0x8D && q[1] != 0x8B) || (q[2] & 0xC7) != 0x05) continue;
+        int32_t disp = *(const volatile int32_t *)(c + 3);
+        if ((c + 7ULL) + (uint64_t)(int64_t)disp != kmap_ptr) continue;
+
+        for (int k = 7; k <= 24; ++k) {
+            if (q[k] != 0xE8) continue;
+            int32_t rel = *(const volatile int32_t *)(c + (uint64_t)k + 1ULL);
+            uint64_t ct = (c + (uint64_t)k + 5ULL) + (uint64_t)(int64_t)rel;
+            if (!kernel_in_range(ct, kl->rx_lo, kl->rx_hi - 48ULL) || *(const volatile uint8_t *)ct != 0x55) break;
+            const volatile uint8_t *f = (const volatile uint8_t *)ct;
+            if (!alloc_fn) {
+                for (int b = 12; b <= 32; ++b) {
+                    if (f[b] == 0x48 && f[b + 1] == 0x81 && f[b + 2] == 0xFE &&
+                        f[b + 3] == 0xFF && f[b + 4] == 0x7F && f[b + 5] == 0xFF && f[b + 6] == 0xFF) {
+                        if (f[4] == 0x41 && f[5] == 0x57 && f[6] == 0x41 && f[7] == 0x56) {
+                            alloc_fn = ct;
+                        }
+                        break;
+                    }
+                }
+            }
+            if (!free_fn &&
+                f[0] == 0x55 && f[1] == 0x48 && f[2] == 0x89 && f[3] == 0xE5 &&
+                f[4] == 0x48 && f[5] == 0x8D && f[6] == 0x94 && f[7] == 0x16 &&
+                f[8] == 0xFF && f[9] == 0x3F && f[10] == 0x00 && f[11] == 0x00) {
+                free_fn = ct;
+            }
+            break;
+        }
+        if (alloc_fn && free_fn) {
+            *out_alloc = alloc_fn;
+            *out_free  = free_fn;
+            return true;
+        }
+    }
+    return false;
+}
+
+RING0_FN bool kernel_find_mem_helpers(const KernelLayout *kl, KernelMemHelpers *out) {
+    if (!kl || !out) return false;
+    out->copyin_fn      = 0;
+    out->copyout_fn     = 0;
+    out->kernel_map_ptr = 0;
+    out->kmem_alloc_fn  = 0;
+    out->kmem_free_fn   = 0;
+
+    // 1. Resolve raw FreeBSD copyin via SceBtDriver's bt_copyin (called right after 0x802F3709 check)
+    uint64_t bt_anchor = 0;
+    if (kernel_find_cdevsw(kl, "bt", NULL, &bt_anchor)) {
+        uint64_t send_hit = kernel_find_bt_send_anchor(kl, bt_anchor);
+        if (send_hit) {
+            uint64_t slim = (send_hit + 64ULL < kl->rx_hi) ? (send_hit + 64ULL) : kl->rx_hi;
+            for (uint64_t a = send_hit + 8ULL; a + 5ULL <= slim; ++a) {
+                if (*(const volatile uint8_t *)a != 0xE8) continue;
+                int32_t rel = *(const volatile int32_t *)(a + 1);
+                uint64_t bt_ci = (a + 5ULL) + (uint64_t)(int64_t)rel;
+                if (!kernel_in_range(bt_ci, kl->rx_lo, kl->rx_hi - 96ULL)) break;
+                for (uint32_t j = 24; j < 92; ++j) {
+                    const volatile uint8_t *q = (const volatile uint8_t *)(bt_ci + j);
+                    if ((q[0] == 0x48 || q[0] == 0x4C) && q[1] == 0x89 && (q[2] & 0xC7) == 0xC7 &&
+                        (q[3] == 0x48 || q[3] == 0x4C) && q[4] == 0x89 && (q[5] & 0xC7) == 0xC6 &&
+                        (q[6] == 0x48 || q[6] == 0x4C) && q[7] == 0x89 && (q[8] & 0xC7) == 0xC2 &&
+                        q[9] == 0xE8) {
+                        int32_t crel = *(const volatile int32_t *)(bt_ci + j + 10);
+                        uint64_t cand = (bt_ci + j + 14ULL) + (uint64_t)(int64_t)crel;
+                        if (kernel_in_range(cand, kl->rx_lo, kl->rx_hi - 16ULL)) {
+                            out->copyin_fn = cand;
+                            break;
+                        }
+                    }
+                }
+                break;
+            }
+        }
+    }
+
+    // 2. Resolve raw FreeBSD copyout via /dev/hid's copyout wrapper (call copyout; test eax,eax; mov $0x803B0006, reg)
+    uint64_t hid_anchor = 0;
+    if (kernel_find_cdevsw(kl, "hid", NULL, &hid_anchor)) {
+        uint64_t hlo = 0, hhi = 0;
+        kernel_make_rx_window(kl, hid_anchor, 0x20000ULL, 0x20000ULL, &hlo, &hhi);
+        for (uint64_t a = hlo + 16ULL; a + 16ULL <= hhi; ++a) {
+            const volatile uint8_t *q = (const volatile uint8_t *)a;
+            // mov r?, rdi; mov r?, rsi; mov r?, rdx; call copyout; test eax, eax; mov $0x803B0006, ecx
+            if ((q[0] == 0x48 || q[0] == 0x4C) && q[1] == 0x89 && (q[2] & 0xC7) == 0xC7 &&
+                (q[3] == 0x48 || q[3] == 0x4C) && q[4] == 0x89 && (q[5] & 0xC7) == 0xC6 &&
+                (q[6] == 0x48 || q[6] == 0x4C) && q[7] == 0x89 && (q[8] & 0xC7) == 0xC2 &&
+                q[9] == 0xE8 && q[14] == 0x85 && q[15] == 0xC0) {
+                for (int k = 16; k <= 24 && a + (uint64_t)k + 4ULL <= hhi; ++k) {
+                    if (q[k] == 0x06 && q[k + 1] == 0x00 && q[k + 2] == 0x3B && q[k + 3] == 0x80) {
+                        int32_t crel = *(const volatile int32_t *)(a + 10);
+                        uint64_t cand = (a + 14ULL) + (uint64_t)(int64_t)crel;
+                        if (kernel_in_range(cand, kl->rx_lo, kl->rx_hi - 16ULL) &&
+                            cand != out->copyin_fn) {
+                            out->copyout_fn = cand;
+                            break;
+                        }
+                    }
+                }
+                if (out->copyout_fn) break;
+            }
+        }
+    }
+
+    // 3. Locate kernel_map, kmem_alloc, kmem_free via "kmem_alloc_contig er" prefix anchor
+    uint64_t s_kaf = 0;
+    {
+        const volatile uint8_t *p = (const volatile uint8_t *)kl->ro_lo;
+        uint64_t len = kl->ro_hi - kl->ro_lo;
+        for (uint64_t i = 0; i + 20ULL <= len; ++i) {
+            if (p[i]=='k' && p[i+1]=='m' && p[i+2]=='e' && p[i+3]=='m' &&
+                p[i+4]=='_' && p[i+5]=='a' && p[i+6]=='l' && p[i+7]=='l' &&
+                p[i+8]=='o' && p[i+9]=='c' && p[i+10]=='_' && p[i+11]=='c' &&
+                p[i+12]=='o' && p[i+13]=='n' && p[i+14]=='t' && p[i+15]=='i' &&
+                p[i+16]=='g' && p[i+17]==' ' && p[i+18]=='e' && p[i+19]=='r') {
+                s_kaf = kl->ro_lo + i;
+                break;
+            }
+        }
+    }
+    if (!s_kaf) return false;
+
+    uint64_t kaf_ref = 0;
+    for (uint64_t a = kl->rx_lo; a + 7ULL <= kl->rx_hi; ++a) {
+        const volatile uint8_t *p = (const volatile uint8_t *)a;
+        if ((p[0] == 0x48 || p[0] == 0x4C) && p[1] == 0x8D && (p[2] & 0xC7) == 0x05) {
+            int32_t disp = *(const volatile int32_t *)(a + 3);
+            uint64_t tgt = (a + 7ULL) + (uint64_t)(int64_t)disp;
+            if (tgt >= s_kaf - 64ULL && tgt <= s_kaf) {
+                kaf_ref = a;
+                break;
+            }
+        }
+    }
+    if (!kaf_ref || kaf_ref < kl->rx_lo + 280ULL) return false;
+
+    for (int pass = 0; pass < 2 && !out->kmem_alloc_fn; ++pass) {
+        for (uint64_t c = kaf_ref - 280ULL; c + 7ULL <= kaf_ref - 64ULL; ++c) {
+            const volatile uint8_t *q = (const volatile uint8_t *)c;
+            if (pass == 0) {
+                if (q[0] != 0x4C || q[1] != 0x8D || q[2] != 0x35) continue;
+            } else {
+                if ((q[0] != 0x48 && q[0] != 0x4C) || (q[1] != 0x8D && q[1] != 0x8B) || (q[2] & 0xC7) != 0x05) continue;
+            }
+            int32_t kdisp = *(const volatile int32_t *)(c + 3);
+            uint64_t ktgt = (c + 7ULL) + (uint64_t)(int64_t)kdisp;
+            if (!kernel_in_range(ktgt, kl->rw_lo, kl->rw_hi - 8ULL) || (ktgt & 7ULL) != 0) continue;
+            uint64_t kval = *(const volatile uint64_t *)ktgt;
+            if (!kernel_is_ptr(kval)) continue;
+            if (find_kmem_funcs(kl, ktgt, &out->kmem_alloc_fn, &out->kmem_free_fn)) {
+                out->kernel_map_ptr = ktgt;
+                break;
+            }
+        }
+    }
+
+    return out->copyin_fn && out->copyout_fn &&
+           out->kernel_map_ptr && out->kmem_alloc_fn && out->kmem_free_fn;
 }
 
 RING0_FN void kernel_wp_begin(uint64_t *out_flags, uint64_t *out_cr0) {

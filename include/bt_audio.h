@@ -17,14 +17,16 @@ typedef struct {
     uint16_t in_peak;
 } BtAudioStats;
 
-int      bt_audio_init(void);
-void     bt_audio_shutdown(void);
-void     bt_audio_start(uint64_t vpad_bt_id);
-void     bt_audio_flush(void);
-void     bt_audio_stop(void);
-bool     bt_audio_is_active(void);
-bool     bt_audio_try_produce_pair(uint8_t out_frame0[200], uint8_t out_frame1[200], uint32_t *out_wait_us);
-void     bt_audio_take_stats(BtAudioStats *out);
+int  bt_audio_init(void);
+void bt_audio_shutdown(void);
+
+// Start/flush/stop/produce are owned exclusively by the unified Bluetooth TX thread.
+bool bt_audio_start(uint64_t vpad_bt_id);
+void bt_audio_flush(void);
+void bt_audio_stop(void);
+bool bt_audio_is_installed(void);
+bool bt_audio_try_produce_pair(uint8_t out_frame0[200], uint8_t out_frame1[200], uint32_t *out_wait_us);
+void bt_audio_take_stats(BtAudioStats *out);
 
 #ifdef __cplusplus
 }

@@ -42,12 +42,14 @@ $CFLAGS = @(
 Write-Host "=== Compiling DualSensePS4 ==="
 $srcFiles = @(
     "$PROJECT/src/daemon_syscalls.c",
-    "$PROJECT/src/kernel.c",
-    "$PROJECT/src/main.c",
-    "$PROJECT/src/vpad.c",
     "$PROJECT/src/log.c",
+    "$PROJECT/src/kernel.c",
+    "$PROJECT/src/dualsense_proto.c",
+    "$PROJECT/src/bt_kernel.c",
+    "$PROJECT/src/bt_audio.c",
+    "$PROJECT/src/vpad.c",
     "$PROJECT/src/bt_driver.c",
-    "$PROJECT/src/bt_audio.c"
+    "$PROJECT/src/main.c"
 )
 
 $objFiles = @()
