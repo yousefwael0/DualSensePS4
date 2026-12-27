@@ -77,7 +77,10 @@ Minimal, DualSense-only GoldHEN background payload (~280 KB, 9 C files + minimal
 - **Bluetooth 3.5 mm microphone & controller speaker:** 3.5 mm headphone stereo output over Bluetooth is implemented and live-verified (single active headset at a time). 3.5 mm microphone input over BT remains parked (low priority for offline jailbroken PS4; duplex also changes incoming report format). Bluetooth controller speaker (`PADSPK`) is parked for future research: `orbis_audiod` streams `mode = 3` silence continuously whenever a BT controller connects, `scePadVirtualDeviceAddDevice` sets virtual pad `deviceCapability = 0x37` (grays out Quick Menu speaker slider), and `SetJediVolumeGain` (`kdump_jedi @ 0x5f7c29`, `gain[3]` = speaker) skips `dev->type == 3`. For future DualSense Edge (`054C:0DF2`) allowlist work, `0x06F8` (Guillemot) sits 11 bytes after `0x044F` (`+0x5B1616 -> +0x5B1621`) in `SceBtDriver`.
 - **Adaptive / haptic triggers:** Intentional non-goal — PS4 games don't support them, and locking triggers to one static mode via an external app defeats immersion.
 - **Open GitHub Issues:**
-  - `#1` Wired USB DualSense support (`054C:0CE6`/`0DF2`, report `0x01`/`0x02`, clean BT ↔ USB handoff, check Feature Report `0x09` cable pairing).
-  - `#2` Controller speaker audio over USB (GoldHEN `.prx` hooking `libSceAudioOut` `PORT_TYPE_PADSPK` + DualSense UAC1 isochronous audio).
+  - `#1` Wired USB DualSense support (`054C:0CE6`/`0DF2`, report `0x01`/`0x02`), USB 3.5 mm headphone audio, clean BT ↔ USB handoff, and native cable pairing (`0x09`).
+  - `#2` Controller speaker audio over Bluetooth (PS4 `0x37` virtual-pad speaker capability + non-silence gating + `0x39` `0x72`/`0xD3`) and USB (UAC1).
   - `#5` User-friendly installation and auto-update flow (no manual FTP / `payloads.ini` editing; preserve other AutoRun entries).
+  - `#8` Microphone input (3.5 mm headset mic with fallback to built-in DualSense mic) + physical Mute button and amber LED.
+  - `#9` DualSense Edge (`054C:0DF2`) Bluetooth allowlist support (second entry via `0x06F8` lead in `SceBtDriver`).
+  - `#10` Multi-headset Bluetooth 3.5 mm headphone audio (2+ simultaneous headsets).
 - **Docs split:** Keep `README.md` plain and user-facing (no raw ioctls, offsets, or internal Sony function names); keep technical internals here in `AGENTS.md`.
